@@ -142,7 +142,9 @@ function pages({ labels, mac }: SettingsSearchContext): PageSpec[] {
       keywords: ["look", "style"],
       sections: [
         { title: "Theme", keywords: ["colour", "color", "dark", "accent"], items: [{ title: "Strength", keywords: ["saturation"] }, { title: "Depth", keywords: ["darkness", "contrast"] }] },
+        { title: "Custom themes", keywords: ["css", "file", "load", "import", "export", "editor", "preset", "colours", "colors"], items: [{ title: "Built-in theme", keywords: ["reset", "default"] }] },
         { title: "Words", keywords: ["labels", "names", "terminology", "tree", "nest", "space", "room"], items: ["Tree and Nest", "Space and Room"] },
+        { title: "Labels", keywords: ["tags", "room labels", "nest labels", "hide labels"], items: [`Show labels on ${nest}s`] },
         { title: "Speaking colour", keywords: ["speaking color", "talking", "ring", "mic level"] },
         { title: "Bottom bar", keywords: ["dock", "order", "buttons", "rearrange"] },
       ],
@@ -160,6 +162,7 @@ function pages({ labels, mac }: SettingsSearchContext): PageSpec[] {
             { title: "Never join already sharing", keywords: ["screen share"] },
           ],
         },
+        { title: "Mixer", keywords: ["levels", "volume", "processing", "equaliser", "equalizer", "noise", "echo", "sources"], items: ["Open Mixer"] },
         {
           title: "Push to talk",
           keywords: ["ptt", "hold to talk", "voice activation"],
@@ -247,12 +250,11 @@ function pages({ labels, mac }: SettingsSearchContext): PageSpec[] {
       page: "notifications",
       keywords: ["alerts", "popups", "toasts"],
       sections: [
-        // Called the same as the Messages switch on this page; "Messages from Raven" is the one to find.
-        { title: "Messages", listed: false, items: [{ title: "Messages from Raven", keywords: ["admin", "announcements", "maintenance", "event invitations"] }] },
+        { title: "Raven and your server", items: [{ title: "Notes from Raven", keywords: ["admin", "announcements", "maintenance", "event invitations", "messages from raven"] }] },
       ],
       items: [
         { title: "Knocks", keywords: ["knock notifications"] },
-        { title: "Messages", keywords: ["message notifications"] },
+        { title: "New messages", keywords: ["messages", "message notifications"] },
         { title: "Show message text", keywords: ["preview", "message preview"] },
         { title: "Events", keywords: ["reminders", "event notifications"] },
       ],

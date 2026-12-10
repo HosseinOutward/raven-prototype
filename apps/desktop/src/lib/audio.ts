@@ -162,6 +162,10 @@ export interface AudioInputDevice {
   sampleRate: number | null;
   channelCount: number | null;
   format: AudioSampleFormat;
+  /** A Bluetooth headset's microphone: opening it puts the headset in call mode. Known on macOS only. */
+  bluetooth?: boolean;
+  /** The microphone Raven uses instead of a Bluetooth one while headset call mode is off. */
+  headsetStandIn?: boolean;
 }
 
 export interface AudioOutputDevice {
@@ -186,6 +190,7 @@ export interface NativeAudioCapabilityReport {
   issues: string[];
   supportedSourceTypes: AudioSourceType[];
   supportsMicrophone: boolean;
+  supportsMonitoring: boolean;
   supportsSystemAudio: boolean;
   supportsAppAudio: boolean;
   supportsScreenAudio: boolean;
@@ -353,6 +358,8 @@ export interface AudioSessionHealth {
   outputFallback: boolean;
   /** Master output mute (deafen). */
   outputMuted: boolean;
+  /** While deafened, others' shared system and app audio keeps playing. Voices stay silent. */
+  deafenKeepsSatellites: boolean;
   /** The one volume for everything Raven plays, -40 to +6 dB. It moves no fader. */
   outputVolumeDb: number;
   /** True once the engine has a saved volume on disk; the engine owns the saved value. */
@@ -431,7 +438,8 @@ export type SoundCue =
   | "shareStopped"
   | "personJoined"
   | "personLeft"
-  | "entryHeadsUp";
+  | "entryHeadsUp"
+  | "handRaised";
 
 /** Kept on this device with the other media settings and pushed to the engine. */
 export interface SoundCueSettings {
@@ -444,6 +452,8 @@ export interface SoundCueSettings {
   screenShares: boolean;
   people: boolean;
   entryHeadsUp: boolean;
+  /** Someone else raised their hand. */
+  hands: boolean;
 }
 
 export interface AudioNetworkTotals {
@@ -533,6 +543,14 @@ export const audioCommands = {
 
   setSoundCueSettings: (settings: SoundCueSettings) =>
     invoke<void>("audio_set_sound_cue_settings", { settings }),
+
+  /** Whether a Bluetooth headset's microphone may be used, which puts the headset in call mode. */
+  setHeadsetCallMode: (allowed: boolean) =>
+    invoke<void>("audio_set_headset_call_mode", { allowed }),
+
+  /** While deafened, keep hearing others' shared system and app audio (and keep receiving it in Bandwidth saver). */
+  setDeafenKeepsSatellites: (keep: boolean) =>
+    invoke<AudioMixerState>("audio_set_deafen_keeps_satellites", { keep }),
 
   setRemoteAudioReceiving: (enabled: boolean) =>
     invoke<AudioMixerState>("audio_set_remote_audio_receiving", { enabled }),

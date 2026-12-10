@@ -42,12 +42,15 @@ const (
 	chatImagePreviewBytes = 512 * 1024
 	chatImageMaxPixels    = 100000000
 	chatImageMaxSide      = 16384
-	chatMaxBodyRunes      = 4096
-	chatMaxBodyBytes      = 16 * 1024
-	chatMaxNameRunes      = 80
-	chatMaxTopicRunes     = 240
-	chatExcerptRunes      = 140
-	chatMaxGroupMembers   = 50
+	// chatImagePreviewSide bounds the preview every reader decodes in the list; the
+	// desktop makes them at most 960 pixels.
+	chatImagePreviewSide = 1024
+	chatMaxBodyRunes     = 4096
+	chatMaxBodyBytes     = 16 * 1024
+	chatMaxNameRunes     = 80
+	chatMaxTopicRunes    = 240
+	chatExcerptRunes     = 140
+	chatMaxGroupMembers  = 50
 
 	chatEditWindow            = 48 * time.Hour
 	chatMaxReactionsPerPerson = 3
@@ -58,6 +61,10 @@ const (
 	chatChangesLimit       = 200
 	// chatUnreadCap bounds how far an unread count is counted; past it clients show "99+".
 	chatUnreadCap = 100
+	// chatMentionScan is how many of the latest messages are searched for mentions of the
+	// reader, so a busy conversation nobody opens doesn't make every list scan its whole
+	// backlog. A mention further back than that is not counted.
+	chatMentionScan = 1000
 
 	chatKindDM    = "dm"
 	chatKindGroup = "group"
@@ -173,8 +180,10 @@ type ChatConversation struct {
 	Role    string    `json:"role"`
 	CanSend bool      `json:"canSend"`
 	// PeerDeleted is set on a direct message whose other person deleted their account.
-	PeerDeleted    bool                `json:"peerDeleted,omitempty"`
-	CanManage      bool                `json:"canManage"`
+	PeerDeleted bool `json:"peerDeleted,omitempty"`
+	CanManage   bool `json:"canManage"`
+	// Access is the viewer's own access to a text room of a tree.
+	Access         *RoomAccess         `json:"access,omitempty"`
 	MemberCount    int64               `json:"memberCount"`
 	LastSeq        int64               `json:"lastSeq"`
 	LastActivityMs int64               `json:"lastActivityMs"`
@@ -182,7 +191,7 @@ type ChatConversation struct {
 	UnreadCount    int64               `json:"unreadCount"`
 	// MentionCount is how many of the unread messages mention the viewer, capped like UnreadCount.
 	MentionCount int64 `json:"mentionCount"`
-	ReadSeq        int64               `json:"readSeq"`
+	ReadSeq      int64 `json:"readSeq"`
 	// PeerReadSeq is how far the other person in a direct message has read. It is present
 	// only when both people share read status.
 	PeerReadSeq *int64 `json:"peerReadSeq,omitempty"`
@@ -245,6 +254,7 @@ func (s *Server) registerChatRoutes(service fiber.Router) {
 	conversation.Post("/messages/:messageId/reactions", s.chatLimiter("react", 60, time.Minute), s.chatRoute("react", s.reactToChatMessage))
 	conversation.Post("/messages/:messageId/poll/vote", s.chatLimiter("react", 60, time.Minute), s.chatRoute("vote", s.voteInChatPoll))
 	conversation.Post("/messages/:messageId/poll/close", s.chatLimiter("edit", 30, time.Minute), s.chatRoute("close poll", s.closeChatPoll))
+	conversation.Post("/messages/:messageId/poll/settings", s.chatLimiter("edit", 30, time.Minute), s.chatRoute("poll settings", s.setChatPollSettings))
 	conversation.Post("/messages/:messageId/edit", s.chatLimiter("edit", 30, time.Minute), s.chatRoute("edit", s.editChatMessage))
 	conversation.Delete("/messages/:messageId", s.chatLimiter("delete", 60, time.Minute), s.chatRoute("delete message", s.deleteChatMessage))
 	conversation.Get("/messages/:messageId/link-preview/image", s.chatRoute("fetch link preview image", s.fetchChatLinkPreviewImage))
@@ -305,6 +315,7 @@ var (
 	errChatRavenReadOnly = fiber.NewError(fiber.StatusForbidden, "Raven can’t read replies.")
 	errChatFriendsOnly   = fiber.NewError(fiber.StatusForbidden, "You can only message people you are friends with.")
 	errChatPeerDeleted   = fiber.NewError(fiber.StatusForbidden, "This account was deleted. You can still read your conversation.")
+	errChatViewOnly      = fiber.NewError(fiber.StatusForbidden, "You can read here, but not write.")
 	errChatNotAllowed    = fiber.NewError(fiber.StatusForbidden, "You are not allowed to do that here.")
 	errChatInvalidBody   = fiber.NewError(fiber.StatusBadRequest, "Raven couldn’t read that request.")
 	errChatGroupFull     = fiber.NewError(fiber.StatusBadRequest, "A group can have up to 50 people.")

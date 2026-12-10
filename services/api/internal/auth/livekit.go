@@ -18,15 +18,17 @@ const (
 	IdentityVideo
 )
 
-// VoiceLimits are server mute and server deafen. A deafened person is also muted.
+// VoiceLimits are server mute, server deafen, and listening only. A deafened person is also
+// muted. Someone listening only may send nothing at all: no sound, camera or screen.
 type VoiceLimits struct {
-	Muted    bool
-	Deafened bool
+	Muted      bool
+	Deafened   bool
+	ListenOnly bool
 }
 
-// Any reports whether either limit is set.
+// Any reports whether any limit is set.
 func (l VoiceLimits) Any() bool {
-	return l.Muted || l.Deafened
+	return l.Muted || l.Deafened || l.ListenOnly
 }
 
 // CallGrants is what one LiveKit participant may do. A token and a live permission change
@@ -55,6 +57,10 @@ func CallGrantsFor(kind IdentityKind, limits VoiceLimits) CallGrants {
 		grants.CanSubscribe = !limits.Deafened
 		return grants
 	}
+	if limits.ListenOnly {
+		grants.CanPublish = false
+		return grants
+	}
 	grants.PublishSources = []livekit.TrackSource{livekit.TrackSource_CAMERA, livekit.TrackSource_SCREEN_SHARE}
 	return grants
 }
@@ -71,6 +77,10 @@ func (g CallGrants) Permission() *livekit.ParticipantPermission {
 	}
 }
 
+// DefaultLiveKitTokenTTL is how long a call token can be used to connect when the caller
+// does not say.
+const DefaultLiveKitTokenTTL = 5 * time.Minute
+
 type LiveKitTokenInput struct {
 	APIKey    string
 	APISecret string
@@ -83,8 +93,11 @@ type LiveKitTokenInput struct {
 }
 
 func SignLiveKitToken(input LiveKitTokenInput) (string, error) {
+	// A token is checked only when someone connects with it, and removing someone from
+	// a call cannot take back a token they already hold, so it stays short. LiveKit
+	// refreshes the token of a connected client by itself.
 	if input.ValidFor <= 0 {
-		input.ValidFor = 2 * time.Hour
+		input.ValidFor = DefaultLiveKitTokenTTL
 	}
 
 	canPublish := input.Grants.CanPublish

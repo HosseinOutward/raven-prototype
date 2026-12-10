@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds, signs and publishes a Raven release, desktop and Android. See docs/releasing.md.
+  Builds, signs and publishes a Raven desktop release. See docs/releasing.md.
 
 .EXAMPLE
   .\release.ps1 build   -Version 0.1.0
@@ -49,9 +49,6 @@ $RemoteRoot = "/srv/raven/releases"
 $PublicKey = Join-Path $Desktop "src-tauri\updater\raven-updater.key.pub"
 $KeepVersions = 5
 $GitHubRepo = "raven-collective/raven-prototype"
-# The Android app (apps/desktop/web). $true builds, signs and publishes its APK with the
-# installers; $false leaves it out of the release entirely.
-$ReleaseAndroid = $false
 
 if ($Scratch) {
   if ($Scratch -notmatch '^[a-z0-9-]+$') { throw "-Scratch must be a simple folder name such as 'test'." }
@@ -99,10 +96,9 @@ function Assert-Version {
     "apps/desktop/package.json"              = (Get-Content -Raw (Join-Path $Desktop "package.json") | ConvertFrom-Json).version
     "apps/desktop/src-tauri/tauri.conf.json" = (Get-Content -Raw (Join-Path $Desktop "src-tauri\tauri.conf.json") | ConvertFrom-Json).version
     "apps/desktop/src-tauri/Cargo.toml"      = [regex]::Match((Get-Content -Raw (Join-Path $Desktop "src-tauri\Cargo.toml")), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-    "packages/shared/package.json"           = (Get-Content -Raw (Join-Path $Root "packages\shared\package.json") | ConvertFrom-Json).version
   }
   foreach ($entry in $declared.GetEnumerator()) {
-    if ($entry.Value -ne $Version) { throw "$($entry.Key) says version $($entry.Value), not $Version. Set the same version in all four files first." }
+    if ($entry.Value -ne $Version) { throw "$($entry.Key) says version $($entry.Value), not $Version. Set the same version in all three files first." }
   }
 }
 
@@ -114,12 +110,10 @@ function Get-Stage {
 
 function Get-Artifacts {
   param([string]$Stage)
-  $artifacts = [ordered]@{
+  return [ordered]@{
     "windows-x86_64" = Join-Path $Stage "Raven_${Version}_x64-setup.exe"
     "linux-x86_64"   = Join-Path $Stage "Raven_${Version}_amd64.AppImage"
   }
-  if ($ReleaseAndroid) { $artifacts["android"] = Join-Path $Stage "Raven_${Version}.apk" }
-  return $artifacts
 }
 
 function Get-Sha256 {
@@ -148,7 +142,9 @@ function Invoke-Sign {
   $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [System.Net.NetworkCredential]::new("", $secure).Password
   try {
     Remove-Item -LiteralPath "$Artifact.sig" -ErrorAction SilentlyContinue
-    Invoke-Native (Get-TauriCli) @("signer", "sign", $Artifact) $Desktop | Out-Null
+    # --app-version binds the signature to this version; the app refuses an update whose
+    # manifest announces any other (requireSignedVersion in tauri.conf.json).
+    Invoke-Native (Get-TauriCli) @("signer", "sign", "--app-version", $Version, $Artifact) $Desktop | Out-Null
   }
   finally {
     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PATH, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
@@ -156,12 +152,13 @@ function Invoke-Sign {
   Assert-Signature $Artifact
 }
 
-# Checks the artifact against the public key built into the app, exactly as Raven will.
+# Checks the artifact against the public key built into the app, and that the signature is
+# bound to this version, exactly as Raven will.
 function Assert-Signature {
   param([string]$Artifact)
   if (-not (Test-Path -LiteralPath "$Artifact.sig")) { throw "$Artifact has no signature." }
   $manifest = Join-Path $Root "tools\release\signature-verify\Cargo.toml"
-  Invoke-Native "cargo" @("run", "--quiet", "--locked", "--manifest-path", $manifest, "--", $Artifact, "$Artifact.sig", $PublicKey) | Out-Null
+  Invoke-Native "cargo" @("run", "--quiet", "--locked", "--manifest-path", $manifest, "--", $Artifact, "$Artifact.sig", $PublicKey, $Version) | Out-Null
 }
 
 function Build-Windows {
@@ -212,30 +209,6 @@ cp "`$base/out/Raven_${Version}_amd64.AppImage" "`$base/out/compatibility-linux.
   if (-not (Test-Path -LiteralPath $Destination)) { throw "The Linux build did not produce $Destination." }
 }
 
-# Android only installs an app over an older one signed with the same key, so every
-# release is signed with this one key, kept beside the updater key on this PC.
-function Build-Android {
-  param([string]$Destination)
-  Write-Host "== Building the Android app"
-  $keyDirectory = Join-Path $env:USERPROFILE ".raven\android"
-  $keystore = Join-Path $keyDirectory "raven-android.keystore"
-  $passwordFile = Join-Path $keyDirectory "raven-android.password.dpapi"
-  if (-not (Test-Path -LiteralPath $keystore) -or -not (Test-Path -LiteralPath $passwordFile)) {
-    throw "The Android signing key or its password file is missing from $keyDirectory. See docs/releasing.md."
-  }
-  $apksigner = Join-Path (Get-ChildItem -Directory -LiteralPath (Join-Path $env:ANDROID_HOME "build-tools") | Sort-Object { [version]$_.Name } | Select-Object -Last 1).FullName "apksigner.bat"
-  $env:VITE_RAVEN_API_URL = $ApiUrl
-  Invoke-Native "bun" @("run", "web:android") $Desktop
-  $secure = ConvertTo-SecureString ((Get-Content -Raw -LiteralPath $passwordFile).Trim())
-  $env:RAVEN_ANDROID_KEY_PASSWORD = [System.Net.NetworkCredential]::new("", $secure).Password
-  try {
-    $unsigned = Join-Path $Desktop "web\android\app\build\outputs\apk\release\app-release-unsigned.apk"
-    Invoke-Native $apksigner @("sign", "--ks", $keystore, "--ks-pass", "env:RAVEN_ANDROID_KEY_PASSWORD", "--out", $Destination, $unsigned) | Out-Null
-  }
-  finally { Remove-Item Env:RAVEN_ANDROID_KEY_PASSWORD -ErrorAction SilentlyContinue }
-  Invoke-Native $apksigner @("verify", $Destination) | Out-Null
-}
-
 # The notes of every version before this one, so someone several versions behind sees them all.
 function Get-NotesHistory([string]$Current) {
   $currentCore = [version]($Current -replace '-.*$', '')
@@ -284,10 +257,6 @@ function Invoke-Build {
   Invoke-Sign $artifacts["windows-x86_64"]
   Build-Linux $stage $artifacts["linux-x86_64"] $commit
   Invoke-Sign $artifacts["linux-x86_64"]
-  if ($ReleaseAndroid) {
-    Build-Android $artifacts["android"]
-    Invoke-Sign $artifacts["android"]
-  }
 
   $notesPath = if ($NotesFile) { $NotesFile } else { Join-Path $Root "docs/release-notes/$Version.md" }
   $notes = if (Test-Path -LiteralPath $notesPath) { (Get-Content -Raw -Encoding UTF8 -LiteralPath $notesPath).Trim() } else { "" }
@@ -312,7 +281,7 @@ function Invoke-Build {
   Write-Host ""
   Write-Host "Raven $Version is built and signed in $stage"
   foreach ($artifact in $artifacts.Values) { Write-Host ("  {0}  {1:N1} MB" -f (Split-Path -Leaf $artifact), ((Get-Item $artifact).Length / 1MB)) }
-  Write-Host "Send these files to friends for a first install. Then: .\release.ps1 publish -Version $Version"
+  Write-Host "Send these two files to friends for a first install. Then: .\release.ps1 publish -Version $Version"
 }
 
 # Fetches the manifest and both installers the way a friend's Raven will (through the
@@ -358,11 +327,11 @@ function Invoke-Publish {
   if ((Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).platforms."windows-x86_64".url -notlike "$PublicBase/*") {
     throw "This build was made for a different destination. Rebuild with the same -Scratch value you publish with."
   }
+  # A rehearsal (build -AllowDirty) snapshots uncommitted work; it must never reach the
+  # updater. Only a -Scratch publish, which nobody's Raven checks, may ship one.
+  if (-not $Scratch) { Get-ReleaseCommit $stage | Out-Null }
   # Refuse early, before friends are told about a version that cannot reach GitHub.
-  if ($GitHub) {
-    Get-ReleaseCommit $stage | Out-Null
-    Assert-GitHubAccess
-  }
+  if ($GitHub) { Assert-GitHubAccess }
   # Server images first, so they exist before any client that needs them is offered.
   if ($Docker) { Invoke-Images }
 
@@ -406,13 +375,9 @@ mv '$incoming' '$final'
 # Makes <version>/latest.json the live manifest. The swap is a rename, so a client never
 # reads a half-written file; the manifest it replaces is kept as latest.previous.json.
 function Get-DownloadPage {
-  $android = if ($ReleaseAndroid) { @"
-  <div class="card">
-    <h2>Android</h2>
-    <a class="button" href="$Version/Raven_${Version}.apk">Download for Android</a>
-    <p>Open the file and allow installing from your browser when Android asks. For a newer version, download and open the new file the same way.</p>
-  </div>
-"@ } else { "" }
+  # Windows and the AppImage are served from here and update themselves; the other builds
+  # come from GitHub Actions and stay on the GitHub release (run `github` before `publish`).
+  $gh = "https://github.com/raven-collective/raven-prototype/releases/download/v$Version"
   return @"
 <!doctype html>
 <html lang="en">
@@ -448,7 +413,26 @@ function Get-DownloadPage {
     <a class="button" href="$Version/Raven_${Version}_amd64.AppImage">Download the AppImage</a>
     <p>Make it executable with <code>chmod +x Raven_${Version}_amd64.AppImage</code>. On newer Ubuntu, install <code>libfuse2t64</code> first.</p>
   </div>
-$android
+  <div class="card">
+    <h2>Linux packages</h2>
+    <p>Install with your package manager. These are not signed, and Raven does not update them itself: install the new file when Raven says a newer version is out.</p>
+    <p><a href="$gh/Raven_${Version}_amd64.deb">Debian 12+, Ubuntu 22.04+ (.deb)</a><br>
+    <a href="$gh/Raven_${Version}_x86_64_fedora.rpm">Fedora 44+ (.rpm)</a><br>
+    <a href="$gh/Raven_${Version}_x86_64_el10.rpm">RHEL, AlmaLinux, Rocky Linux 10 with EPEL and CRB (.rpm)</a><br>
+    <a href="$gh/Raven_${Version}_x86_64_opensuse.rpm">openSUSE Leap 16, Tumbleweed (.rpm)</a><br>
+    <a href="$gh/raven-desktop-${Version}-1-x86_64.pkg.tar.zst">Arch Linux</a></p>
+  </div>
+  <div class="card">
+    <h2>macOS 13 or later</h2>
+    <a class="button" href="$gh/Raven_${Version}_aarch64.dmg">Apple silicon</a> <a class="button" href="$gh/Raven_${Version}_x64.dmg">Intel</a>
+    <p>macOS refuses the first launch: open System Settings &gt; Privacy &amp; Security and choose "Open Anyway" under the message about Raven, once. To update, install the new file.</p>
+  </div>
+  <div class="card">
+    <h2>Android 8.0 or later (early preview)</h2>
+    <a class="button" href="$gh/Raven_${Version}_arm64.apk">Download the APK</a>
+    <p>For phones with an arm64 processor. Open the file on the phone and allow installing from that source when Android asks. To update, install the new file over the old one.</p>
+  </div>
+  <p>Linux packages, macOS and Android are downloaded from <a href="https://github.com/raven-collective/raven-prototype/releases/tag/v$Version">the GitHub release</a>, where <code>SHA256SUMS</code> files list their checksums.</p>
   <p>Running your own server? See the <a href="https://github.com/raven-collective/raven-prototype/blob/main/docs/self-hosting.md">self-hosting guide</a>.</p>
 </main>
 </body>
@@ -473,9 +457,15 @@ $(Get-DownloadPage)
 PAGE
 chmod 0644 .index.html.new
 mv .index.html.new index.html
-# Keep the newest $KeepVersions versions (and always the live one); the disk here is small.
+# Keep the newest $KeepVersions versions, always the live one, and the one
+# latest.previous.json names, so rolling back never points at a deleted folder. The disk
+# here is small.
+previous=''
+if [ -f latest.previous.json ]; then
+  previous=`$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' latest.previous.json | head -n 1)
+fi
 ls -1d [0-9]*/ 2>/dev/null | tr -d / | sort -V | head -n -$KeepVersions | while read -r old; do
-  [ "`$old" = '$Version' ] || rm -rf -- "`$old"
+  [ "`$old" = '$Version' ] || [ "`$old" = "`$previous" ] || rm -rf -- "`$old"
 done
 "@ | Out-Null
 }
@@ -530,7 +520,9 @@ function Assert-GitHubRelease {
   $download = Join-Path (Split-Path -Parent $Files[0]) "github-check"
   Remove-Item -Recurse -Force -LiteralPath $download -ErrorAction SilentlyContinue
   try {
-    Invoke-Native "gh" @("release", "download", $Tag, "--repo", $GitHubRepo, "--dir", $download)
+    # Only this build's files: the release also holds what GitHub Actions built.
+    $patterns = @($Files | ForEach-Object { "--pattern"; (Split-Path -Leaf $_) })
+    Invoke-Native "gh" (@("release", "download", $Tag, "--repo", $GitHubRepo, "--dir", $download) + $patterns)
     foreach ($file in $Files) {
       $name = Split-Path -Leaf $file
       $copy = Join-Path $download $name
@@ -586,29 +578,49 @@ function Invoke-GitHub {
   if ($exists -and "$draft".Trim() -eq "true") {
     throw "An unfinished draft of $tag is on GitHub. Remove it, then run this again: gh release delete $tag --repo $GitHubRepo"
   }
-  if ($exists) { Write-Host "  release $tag is already on GitHub" }
-  else {
-    $notes = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $stage "latest.json") | ConvertFrom-Json).notes
-    $android = if ($ReleaseAndroid) { "`n- **Android:** ``Raven_${Version}.apk``. Open it and allow installing from your browser when Android asks." } else { "" }
-    $body = @"
-$notes
-
-## Install
-
-- **Windows:** ``Raven_${Version}_x64-setup.exe``. Windows may say the publisher is unknown: choose "More info", then "Run anyway".
-- **Linux:** ``Raven_${Version}_amd64.AppImage``. Run ``chmod +x`` on it. On newer Ubuntu, install ``libfuse2t64`` first.$android
-
-Raven tells you when a newer version is out.
-
-## Your own server
-
-Server images are on Docker Hub: [soroushtaheri/raven-api](https://hub.docker.com/r/soroushtaheri/raven-api) and [soroushtaheri/raven-admin](https://hub.docker.com/r/soroushtaheri/raven-admin). See the [self-hosting guide](https://github.com/$GitHubRepo/blob/$tag/docs/self-hosting.md).
-"@
+  if (-not $exists) {
+    # The same text GitHub Actions uses when it creates the release from the tag first
+    # (infra/release/attach-to-github-release.sh).
+    $notes = "$((Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $stage "latest.json") | ConvertFrom-Json).notes)".Trim()
+    $template = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Root "infra\release\github-release.md")
+    # The notes go in last, so nothing written in them is taken for a placeholder.
+    $body = $template.Replace("{{version}}", $Version).Replace("{{tag}}", $tag).Replace("{{repo}}", $GitHubRepo).Replace("{{notes}}", $notes).TrimStart()
     $bodyFile = Join-Path $stage "github-notes.md"
     [IO.File]::WriteAllText($bodyFile, ($body -replace "`r", ""), (New-Object Text.UTF8Encoding($false)))
     Write-Host "== Creating the GitHub release $tag"
-    Invoke-Native "gh" (@("release", "create", $tag, "--repo", $GitHubRepo, "--verify-tag", "--title", "Raven $Version", "--notes-file", $bodyFile) + $files)
+    $createArguments = @("release", "create", $tag, "--repo", $GitHubRepo, "--verify-tag", "--title", "Raven $Version", "--notes-file", $bodyFile) + $files
+    $ErrorActionPreference = "Continue"
+    & gh @createArguments
+    $created = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = "Stop"
     Remove-Item -LiteralPath $bodyFile -Force
+    if (-not $created) {
+      # GitHub Actions may have created it from the tag at the same moment; then add to theirs.
+      $ErrorActionPreference = "Continue"
+      $draft = (& gh release view $tag --repo $GitHubRepo --json isDraft --jq .isDraft 2>$null)
+      $exists = $LASTEXITCODE -eq 0
+      $ErrorActionPreference = "Stop"
+      if (-not $exists) { throw "Creating the GitHub release $tag failed." }
+      # gh leaves a draft behind when an upload fails half way.
+      if ("$draft".Trim() -eq "true") {
+        throw "An unfinished draft of $tag is on GitHub. Remove it, then run this again: gh release delete $tag --repo $GitHubRepo"
+      }
+    }
+  }
+  if ($exists) {
+    # Made by GitHub Actions from the tag, or by an earlier run: add this build's files it
+    # lacks. A file already there is compared below, never replaced.
+    Write-Host "  release $tag is already on GitHub"
+    $ErrorActionPreference = "Continue"
+    $onRelease = @(& gh release view $tag --repo $GitHubRepo --json assets --jq ".assets[].name")
+    $listed = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = "Stop"
+    if (-not $listed) { throw "Could not list the files on the GitHub release $tag." }
+    $missing = @($files | Where-Object { $onRelease -notcontains (Split-Path -Leaf $_) })
+    if ($missing.Count -gt 0) {
+      Write-Host "== Adding $($missing.Count) files to the GitHub release $tag"
+      Invoke-Native "gh" (@("release", "upload", $tag, "--repo", $GitHubRepo) + $missing)
+    }
   }
   Assert-GitHubRelease $tag $files
   Write-Host "https://github.com/$GitHubRepo/releases/tag/$tag"
@@ -638,6 +650,14 @@ function Invoke-Images {
   if ($LASTEXITCODE -ne 0 -or -not $stageInWsl) { throw "Could not reach the WSL distro '$WslDistro'." }
   $tags = if ($NoLatest) { "" } else { " -t $ImageNamespace/raven-`$name:latest" }
   $output = if ($DryRun) { "--output type=image,push=false" } else { "--push" }
+  # Optional Go module proxy list for the API image, for networks where proxy.golang.org
+  # refuses downloads (see infra/homelab/api.Dockerfile). Off unless set.
+  $goProxy = ""
+  if ($env:RAVEN_GOPROXY) {
+    if ($env:RAVEN_GOPROXY -notmatch '^[A-Za-z0-9:/._|,-]+$') { throw "RAVEN_GOPROXY may hold only URLs separated by '|' or ','." }
+    $goProxy = " --build-arg 'GOPROXY=$($env:RAVEN_GOPROXY)'"
+    Write-Host "  Go modules through: $($env:RAVEN_GOPROXY)"
+  }
   $script = @"
 set -euo pipefail
 command -v docker >/dev/null || { echo 'Docker is not installed in this WSL distro. See docs/releasing.md.' >&2; exit 3; }
@@ -649,7 +669,7 @@ mkdir -p "`$base/source"
 tar -xf '$stageInWsl/source.tar' -C "`$base/source"
 cd "`$base/source"
 for name in api admin; do
-  docker buildx build --builder raven-multi --platform linux/amd64,linux/arm64     -f infra/homelab/`$name.Dockerfile --build-arg RAVEN_VERSION=$Version     -t $ImageNamespace/raven-`$name:$Version$tags $output .
+  docker buildx build --builder raven-multi --platform linux/amd64,linux/arm64     -f infra/homelab/`$name.Dockerfile --build-arg RAVEN_VERSION=$Version$goProxy     -t $ImageNamespace/raven-`$name:$Version$tags $output .
 done
 if [ '$DryRun' = 'False' ]; then
   for name in api admin; do

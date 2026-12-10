@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { ArrowDownToLine, Bell, Check, ChevronLeft, ChevronRight, Command, Copy, Minus, Search, Square, UserMinus, UserPlus, X } from "lucide-react";
+import { ArrowDownToLine, Bell, Check, ChevronLeft, ChevronRight, Command, Copy, Minus, Search, Settings, Square, UserMinus, UserPlus, X } from "lucide-react";
 import type { RavenShellData, RavenView } from "./state";
 import { displayNameFor } from "./state";
 import { PendingList } from "./Inbox";
@@ -32,9 +32,14 @@ export function TopBar({
   onForward: () => void;
   update: UpdaterSnapshot | null;
 }) {
+  const trafficLightInset = useTrafficLightInset();
   return (
     <header
-      className="raven-window-drag grid h-10 shrink-0 grid-cols-[minmax(0,1fr)_minmax(200px,440px)_minmax(0,1fr)] items-center gap-3 bg-background pl-2 text-foreground"
+      className={cn(
+        "raven-window-drag grid h-10 shrink-0 grid-cols-[minmax(0,1fr)_minmax(200px,440px)_minmax(0,1fr)] items-center gap-3 bg-background text-foreground",
+        trafficLightInset ? "pl-[78px]" : "pl-2",
+        nativeWindowControls && "pr-2",
+      )}
       onMouseDown={handleCaptionMouseDown}
     >
       <div className="flex items-center gap-0.5">
@@ -50,7 +55,17 @@ export function TopBar({
 
       <div className="flex items-center justify-end">
         <UpdateNotice update={update} onOpen={() => onNavigate({ kind: "settings", section: "updates" })} />
-        <InboxButton data={data} onNavigate={onNavigate} />
+        <Tooltip label="Settings" side="bottom">
+          <button
+            type="button"
+            aria-label="Settings"
+            onClick={() => onNavigate({ kind: "settings" })}
+            className="raven-no-drag mr-1 flex h-7 w-7 items-center justify-center rounded-control text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        </Tooltip>
+        <ReachingYouButton data={data} onNavigate={onNavigate} />
         <WindowCaptionControls />
       </div>
     </header>
@@ -58,9 +73,10 @@ export function TopBar({
 }
 
 export function BareTopBar({ title = "Raven" }: { title?: string }) {
+  const trafficLightInset = useTrafficLightInset();
   return (
     <header
-      className="raven-window-drag flex h-10 shrink-0 items-center bg-background pl-3 text-foreground"
+      className={cn("raven-window-drag flex h-10 shrink-0 items-center bg-background text-foreground", trafficLightInset ? "pl-[78px]" : "pl-3")}
       onMouseDown={handleCaptionMouseDown}
     >
       <div className="min-w-0 truncate text-small font-medium text-muted-foreground">{title}</div>
@@ -70,16 +86,16 @@ export function BareTopBar({ title = "Raven" }: { title?: string }) {
   );
 }
 
-function InboxButton({ data, onNavigate }: { data: RavenShellData; onNavigate: (view: RavenView) => void }) {
+function ReachingYouButton({ data, onNavigate }: { data: RavenShellData; onNavigate: (view: RavenView) => void }) {
   const [open, setOpen] = useState(false);
   const count = data.pending.length;
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <Tooltip label={count ? `${count} waiting for you` : "Inbox"} side="bottom">
+      <Tooltip label={count ? `${count} reaching you` : "Reaching you"} side="bottom">
         <PopoverTrigger asChild>
           <button
             type="button"
-            aria-label={count ? `Inbox, ${count} waiting for you` : "Inbox"}
+            aria-label={count ? `${count} reaching you` : "Reaching you"}
             className={cn(
               "raven-no-drag relative mr-1 flex h-7 w-7 items-center justify-center rounded-control text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground",
               open && "bg-secondary text-foreground",
@@ -145,7 +161,50 @@ function CaptionIconButton({
   );
 }
 
+/**
+ * Whether the top bar leaves room on the left for macOS's own window buttons. They sit
+ * there in a window (tauri.macos.conf.json) and hide in full screen until the pointer
+ * reaches the top of the screen, when macOS slides its title bar over the top bar.
+ */
+function useTrafficLightInset(): boolean {
+  const [fullScreen, setFullScreen] = useState(false);
+  useEffect(() => {
+    if (!nativeWindowControls) return;
+    const appWindow = currentTauriWindow();
+    if (!appWindow) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => {
+      void appWindow
+        .isFullscreen()
+        .then((next) => {
+          if (active) setFullScreen(next);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    appWindow
+      .onResized(refresh)
+      .then((next) => {
+        if (active) unlisten = next;
+        else next();
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+  return nativeWindowControls && !fullScreen;
+}
+
+/** Minimize, maximize and close, drawn by Raven where the system draws none (not macOS). */
 function WindowCaptionControls() {
+  if (nativeWindowControls) return null;
+  return <DrawnCaptionControls />;
+}
+
+function DrawnCaptionControls() {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -264,6 +323,11 @@ const isMac = typeof navigator !== "undefined" && /Macintosh|Mac OS X/i.test(nav
 // On macOS a maximized ("zoomed") window still sits under the menu bar; only full screen
 // takes the whole display, so there the maximize button means full screen.
 const maximizeIsFullScreen = isMac;
+
+// macOS draws the real red, yellow and green buttons over the top bar's left end
+// (titleBarStyle "Overlay" in tauri.macos.conf.json). They keep working in full screen,
+// where macOS shows them in the title bar it slides down from the top of the screen.
+const nativeWindowControls = isMac;
 
 /** Maximizes or restores the window (full screen on macOS); resolves to the new state. */
 async function toggleWindowMaximize(appWindow: ReturnType<typeof getCurrentWindow>): Promise<boolean> {

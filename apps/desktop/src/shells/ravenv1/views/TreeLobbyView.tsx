@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowUpDown, ChevronDown, FolderPlus, Globe2, Hand, Lock, LogIn, MoreHorizontal, Plus, Settings, UserPlus, UserRound } from "lucide-react";
 import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { api, type TreeDetails, type TreeMember, type TreeSearchResult } from "@/lib/api";
 import type { ChatStore } from "@/lib/chat/store";
+import { RoomMeta } from "@/components/RoomLabels";
 import { treeCan } from "@/lib/permissions";
 import { RoomDialog } from "./RoomDoor";
 import { cn } from "@/lib/utils";
@@ -101,18 +101,7 @@ export function TreeLobbyView({
             {tree.visibility === "public" ? <Globe2 className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
             {subtitle.visibility}
             <span aria-hidden>·</span>
-            <span className="hidden min-[1100px]:inline">{subtitle.members}</span>
-            {/* The members column needs a wide window; below that the count opens the same list. */}
-            <Popover>
-              <PopoverTrigger asChild>
-                <button type="button" className="rounded-chip underline-offset-4 transition-colors hover:text-foreground hover:underline min-[1100px]:hidden">
-                  {subtitle.members}
-                </button>
-              </PopoverTrigger>
-              <PopoverContent align="start" className="max-h-[60vh] w-72 overflow-y-auto p-2">
-                {membersList}
-              </PopoverContent>
-            </Popover>
+            {subtitle.members}
             {subtitle.inside ? (
               <>
                 <span aria-hidden>·</span>
@@ -210,7 +199,7 @@ export function TreeLobbyView({
               {summaryNest && summary.kind === "here" ? (
                 <Button size="sm" variant="secondary" onClick={() => onNavigate(nestView(summaryNest))}>Return</Button>
               ) : summaryNest && summary.kind === "live" ? (
-                <Button size="sm" disabled={!canJoin} onClick={() => onNavigate(nestView(summaryNest))}>Join {summaryNest.name}…</Button>
+                <Button size="sm" disabled={!canJoin} aria-label={`Join ${summaryNest.name}…`} onClick={() => onNavigate(nestView(summaryNest))}>Join…</Button>
               ) : null}
             </div>
             {tree.description ? <p className="max-w-prose text-small text-muted-foreground">{tree.description}</p> : null}
@@ -241,7 +230,7 @@ export function TreeLobbyView({
             {liveNests.length && !chat ? (
               <section>
                 <SectionLabel className="mb-1">Live now</SectionLabel>
-                <div className="grid gap-3 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {liveNests.map((nest) => (
                     <LiveNestCard
                       key={nest.id}
@@ -284,7 +273,10 @@ export function TreeLobbyView({
                         className="group flex h-11 w-full items-center gap-3 px-3.5 text-left transition-colors hover:bg-secondary"
                       >
                         <NestGlyph kind="voice" className="text-subtle" />
-                        <span className="min-w-0 flex-1 truncate text-body">{nest.name}</span>
+                        <span className="flex min-w-0 flex-1 items-baseline gap-2.5">
+                          <span className="min-w-0 truncate text-body">{nest.name}</span>
+                          <RoomMeta access={nest.access} kind="voice" labels={[]} className="shrink-0" />
+                        </span>
                         {state !== "Empty" && state !== "Created" ? <span className="shrink-0 text-caption text-muted-foreground">{state}</span> : null}
                       </button>
                     );
@@ -330,9 +322,10 @@ export function TreeLobbyView({
             ) : null}
           </div>
 
-          <aside className="hidden min-w-0 space-y-6 min-[1100px]:block">
+          {/* One column below 1100px, so the members follow the nests; the rules are above them there. */}
+          <aside className="min-w-0 space-y-6">
             {membersList}
-            <HouseRules rules={details.rules ?? []} />
+            <HouseRules rules={details.rules ?? []} className="hidden min-[1100px]:block" />
           </aside>
         </div>
       </ViewBody>
@@ -341,7 +334,7 @@ export function TreeLobbyView({
         open={createNestOpen}
         onOpenChange={setCreateNestOpen}
         title={`New ${nestSingular}`}
-        description={`Everyone in ${tree.name} will be able to see it and join.`}
+        description={`Everyone in ${tree.name} can see it and join, unless the owner’s access rules say otherwise.`}
         placeholder="Lounge"
         submitLabel={`Create ${nestSingular}`}
         onSubmit={async (name, door) => {
@@ -356,7 +349,7 @@ export function TreeLobbyView({
             open={createTextNestOpen}
             onOpenChange={setCreateTextNestOpen}
             title={`New text ${nestSingular}`}
-            description={`A place to write. Everyone in ${tree.name} can read it and write in it.`}
+            description={`A place to write. Everyone in ${tree.name} can read it and write in it, unless the owner’s access rules say otherwise.`}
             label="Name"
             placeholder="general"
             submitLabel={`Create text ${nestSingular}`}
@@ -434,7 +427,7 @@ function MembersList({ members, selfId, data, onNavigate, onRenameSelf }: { memb
       ) : null}
       {groups.around.length ? (
         <section>
-          <SectionLabel className="mb-1 px-2">Around · {groups.around.length}</SectionLabel>
+          <SectionLabel className="mb-1 px-2">Around now · {groups.around.length}</SectionLabel>
           <div className="space-y-px">{groups.around.map(row)}</div>
         </section>
       ) : null}
@@ -457,7 +450,7 @@ function MemberRow({
   const away = presence === "offline" || presence === "invisible";
   const status = away ? null : nestName ? `In ${nestName}` : presence === "around" ? null : PRESENCE[presence].label;
   const tags = isSelf
-    ? `You · ${member.nickname ? TREE_ROLE_LABEL[member.role] : "Set your name here"}`
+    ? `You · ${TREE_ROLE_LABEL[member.role]}`
     : member.role !== "member" ? TREE_ROLE_LABEL[member.role] : "";
   return (
     <button

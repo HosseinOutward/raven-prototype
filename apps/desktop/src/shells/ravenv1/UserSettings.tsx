@@ -37,8 +37,11 @@ import {
 } from "./SettingsScaffold";
 import { InfoTooltip } from "./atoms";
 import { cn } from "@/lib/utils";
+import { useShowRoomLabels, writeShowRoomLabels } from "@/lib/roomLabelPreference";
 import { SPEAKING_COLORS, useSpeakingColor, writeSpeakingColor } from "@/lib/speakingColor";
 import { THEME_COLORS, THEME_DEPTHS, THEME_STRENGTHS, useTheme, writeTheme, type ThemeColorId } from "@/lib/theme";
+import { useCustomThemes } from "@/lib/customThemes";
+import { CustomThemesSection, ThemeEditor } from "./CustomThemes";
 import { ConfirmLeaveSection, DockOrderSection } from "./DockSettings";
 import { useSettingsSearch } from "./SettingsSearchField";
 import { revealSettingsItem, SETTINGS_PAGE_LABELS, settingsSearchIndex, type UserSettingsSection } from "./settingsSearch";
@@ -188,7 +191,7 @@ function UserSettingsPage({
     case "appearance":
       return <AppearanceSettings data={data} />;
     case "audio-video":
-      return <AudioVideoSettings data={data} media={media} />;
+      return <AudioVideoSettings data={data} media={media} onNavigate={onNavigate} />;
     case "hotkeys":
       return (
         <SettingsPage title="Hotkeys" description="Shortcuts that work even when Raven is in the background.">
@@ -210,8 +213,8 @@ function UserSettingsPage({
     case "notifications":
       return (
         <SettingsPage title="Notifications" description="What Raven tells you about while you are in another app or it is in the tray.">
-          <RavenMessagesSetting data={data} />
           <NotificationSettingsPanel />
+          <RavenMessagesSetting data={data} />
         </SettingsPage>
       );
     case "server":
@@ -332,9 +335,13 @@ function ProfileSettings({ data }: { data: RavenShellData }) {
 
 function AppearanceSettings({ data }: { data: RavenShellData }) {
   const [uiLabels, setUiLabels] = useAppliedPreference<UILabelPreference>(data.preferences.uiLabels, (value) => data.updatePreferences({ uiLabels: value }));
+  // The theme being edited: an id, null for a new one, undefined while the page shows.
+  const [editing, setEditing] = useState<string | null | undefined>(undefined);
+  if (editing !== undefined) return <ThemeEditor themeId={editing} onClose={() => setEditing(undefined)} />;
   return (
     <SettingsPage title="Appearance">
       <ThemeSection />
+      <CustomThemesSection onEdit={setEditing} />
       <SettingsSection title="Words" description="What Raven calls groups and the rooms inside them.">
         <SettingsRows>
           <SettingsChoice
@@ -351,6 +358,7 @@ function AppearanceSettings({ data }: { data: RavenShellData }) {
           />
         </SettingsRows>
       </SettingsSection>
+      <RoomLabelsSection data={data} />
       <SpeakingColorSection />
       <DockOrderSection />
     </SettingsPage>
@@ -443,13 +451,21 @@ const CUSTOM_SWATCH_SWEEP = `conic-gradient(${[0, 60, 120, 180, 240, 300, 360].m
 /** The colour of Raven's surfaces. Kept on this device. */
 function ThemeSection() {
   const theme = useTheme();
+  const customInUse = useCustomThemes().activeId !== null;
   const swatches = [
     ...THEME_SWATCHES,
     { id: "custom" as const, label: "Custom", background: theme.color === "custom" ? THEME_SWATCH(theme.customHue) : CUSTOM_SWATCH_SWEEP },
   ];
   const noColor = theme.color === "graphite";
   return (
-    <SettingsSection title="Theme" description="The colour of the window and its panels. People, speaking and warnings keep their own colours. It is kept on this device.">
+    <SettingsSection
+      title="Theme"
+      description={
+        customInUse
+          ? "Not in use while a custom theme is chosen below. Choose “Built-in theme” there to use it again."
+          : "The colour of the window and its panels. People, speaking and warnings keep their own colours. It is kept on this device."
+      }
+    >
       <SettingsRows>
         <SwatchRow label="Theme colour" swatches={swatches} selected={theme.color} onSelect={(color) => writeTheme({ color })} />
         {theme.color === "custom" ? (
@@ -486,9 +502,34 @@ function ThemeSection() {
 }
 
 /** The colour that shows who is talking. Kept on this device. */
-function SpeakingColorSection() {
+function RoomLabelsSection({ data }: { data: RavenShellData }) {
+  const nests = data.labels.nestPlural.toLowerCase();
   return (
-    <SettingsSection title="Speaking colour" description="The ring around whoever is talking, and your own mic level. It is kept on this device.">
+    <SettingsSection title="Labels" description="This choice is kept on this device and changes nothing about who can use what.">
+      <SettingsRows>
+        <SettingsToggleRow
+          label={`Show labels on ${nests}`}
+          description={`The owner of a ${data.labels.treeSingular.toLowerCase()} can put labels on its ${nests} and show them to members.`}
+          checked={useShowRoomLabels()}
+          onChange={writeShowRoomLabels}
+        />
+      </SettingsRows>
+    </SettingsSection>
+  );
+}
+
+function SpeakingColorSection() {
+  const { themes, activeId } = useCustomThemes();
+  const themeSetsIt = themes.find((theme) => theme.id === activeId)?.tokens.speaking !== undefined;
+  return (
+    <SettingsSection
+      title="Speaking colour"
+      description={
+        themeSetsIt
+          ? "Not in use while your custom theme sets its own speaking colour. Empty it in that theme’s colours to use this again."
+          : "The ring around whoever is talking, and your own mic level. It is kept on this device."
+      }
+    >
       <SettingsRows>
         <SwatchRow
           label="Speaking colour"
@@ -529,6 +570,13 @@ function SoundCueSection({ media, nest }: { media: RavenMediaAdapterState; nest:
           checked={cues.entryHeadsUp}
           disabled={off}
           onChange={(entryHeadsUp) => media.setSoundCues({ entryHeadsUp })}
+        />
+        <SettingsToggleRow
+          label="Someone would like to speak"
+          description="A soft note when someone else raises their hand. Nothing plays when it goes down."
+          checked={cues.hands}
+          disabled={off}
+          onChange={(hands) => media.setSoundCues({ hands })}
         />
         <SettingsToggleRow
           label="People joining and leaving"
@@ -596,11 +644,11 @@ function SoundCueVolume({ value, disabled, onCommit }: { value: number; disabled
 function RavenMessagesSetting({ data }: { data: RavenShellData }) {
   const [on, setOn] = useAppliedPreference(data.preferences.ravenMessages !== false, (value) => data.updatePreferences({ ravenMessages: value }));
   return (
-    <SettingsSection title="Messages">
+    <SettingsSection title="Raven and your server">
       <SettingsRows>
         <SettingsToggleRow
-          label="Messages from Raven"
-          description={"Raven uses this to send you event invitations and their updates from your spaces, and notes from the person who runs this server, such as planned maintenance. Turn it off and you won't get any of these, including the admin's. Event notifications have their own switch under Notifications."}
+          label="Notes from Raven"
+          description={`Raven uses this to send you event invitations and their updates from your ${data.labels.treePlural.toLowerCase()}, and notes from the person who runs this server, such as planned maintenance. Turn it off and you won’t get any of these, including the admin’s. The Events switch only decides whether they also show as a Windows notification.`}
           checked={on}
           onChange={setOn}
         />
@@ -609,7 +657,7 @@ function RavenMessagesSetting({ data }: { data: RavenShellData }) {
   );
 }
 
-function AudioVideoSettings({ data, media }: { data: RavenShellData; media: RavenMediaAdapterState }) {
+function AudioVideoSettings({ data, media, onNavigate }: { data: RavenShellData; media: RavenMediaAdapterState; onNavigate?: (view: RavenView) => void }) {
   const nest = data.labels.nestSingular.toLowerCase();
   const [joinMuted, setJoinMuted] = useAppliedPreference(data.preferences.alwaysJoinMuted, (value) => data.updatePreferences({ alwaysJoinMuted: value }));
   const [joinCameraOff, setJoinCameraOff] = useAppliedPreference(data.preferences.joinWithCameraOff, (value) => data.updatePreferences({ joinWithCameraOff: value }));
@@ -624,6 +672,18 @@ function AudioVideoSettings({ data, media }: { data: RavenShellData; media: Rave
           <SettingsToggleRow label="Never join already sharing" description="A screen share you started earlier does not carry into the next call." checked={joinNoShare} onChange={setJoinNoShare} />
         </SettingsRows>
       </SettingsSection>
+
+      {onNavigate ? (
+        <SettingsSection title="Mixer">
+          <SettingsRows>
+            <SettingsRow
+              label="Levels and processing for every source"
+              description="Each sound you send and hear, with its own level and processing."
+              control={<Button variant="secondary" onClick={() => onNavigate({ kind: "mixer" })}>Open Mixer</Button>}
+            />
+          </SettingsRows>
+        </SettingsSection>
+      ) : null}
 
       <PushToTalkSettings />
 
@@ -674,7 +734,7 @@ function AudioVideoSettings({ data, media }: { data: RavenShellData; media: Rave
         </SettingsRows>
       </SettingsSection>
 
-      <SettingsSection title="When you stop hearing people" description="What the headphones button in the bottom bar does.">
+      <SettingsSection title="When you stop hearing people" description="What the headphones button in the bottom bar does. It mutes your microphone too, and turning the microphone back on lets you hear again.">
         <SettingsRows>
           <SettingsChoice
             title="Silence it here"
@@ -689,6 +749,22 @@ function AudioVideoSettings({ data, media }: { data: RavenShellData; media: Rave
             selected={media.deafenMode === "bandwidthSaver"}
             disabled={media.busy}
             onSelect={() => void media.setDeafenMode("bandwidthSaver")}
+          />
+        </SettingsRows>
+        <SettingsRows>
+          <SettingsToggleRow
+            label="Hear shared audio"
+            description="System and app audio others share keeps playing. Voices stay silent."
+            checked={media.deafenHearsSatellites}
+            disabled={media.busy}
+            onChange={(hear) => void media.setDeafenHearsSatellites(hear)}
+          />
+          <SettingsToggleRow
+            label="Keep sharing my audio"
+            description="Your system and app audio keeps playing for others. Your microphone is muted either way."
+            checked={media.deafenKeepsMySatellites}
+            disabled={media.busy}
+            onChange={media.setDeafenKeepsMySatellites}
           />
         </SettingsRows>
       </SettingsSection>

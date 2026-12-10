@@ -24,6 +24,8 @@ function throwing(name: string) {
   };
 }
 
+// Web is never a Tauri runtime; desktop code checks this before native-only paths.
+export const isTauri = (): boolean => false;
 export const invoke = rejecting("invoke");
 export const listen = rejecting("listen");
 export const getCurrentWindow = throwing("getCurrentWindow");

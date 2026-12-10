@@ -281,6 +281,11 @@ func (s *Server) castCallVote(c *fiber.Ctx) error {
 // vote are told about it.
 func (s *Server) currentCallVote(c *fiber.Ctx) error {
 	user := currentUser(c)
+	if hidden, err := nestHiddenFrom(s.db, c.Params("id"), user.ID); err != nil {
+		return err
+	} else if hidden {
+		return c.JSON(fiber.Map{"vote": nil})
+	}
 	votes := s.callVotes
 	votes.mu.Lock()
 	defer votes.mu.Unlock()
@@ -322,7 +327,7 @@ func (s *Server) settleCallVote(vote *callVote, update CallVoteUpdate) {
 		s.publishCallVote(update, vote.audience())
 		return
 	}
-	until := time.Now().Add(callVoteRemoval).UTC().Format(time.RFC3339Nano)
+	until := database.Timestamp(time.Now().Add(callVoteRemoval))
 	if _, err := s.db.Exec(
 		`UPDATE nest_members SET removed_until = ?, updated_at = ? WHERE nest_id = ? AND user_id = ?`,
 		until, database.Now(), vote.nestID, vote.targetID,
@@ -337,7 +342,17 @@ func (s *Server) settleCallVote(vote *callVote, update CallVoteUpdate) {
 	s.kickFromCall(vote.nestID, vote.targetID)
 }
 
+// publishCallVote tells the people in a vote about it, except anyone the room was hidden
+// from since it started.
 func (s *Server) publishCallVote(update CallVoteUpdate, audience []string) {
+	treeID, members, err := s.nestAudience(update.NestID)
+	if err != nil {
+		log.Printf("event stream: audience for call vote: %v", err)
+		return
+	}
+	if treeID != "" {
+		audience = onlyIDs(audience, members)
+	}
 	s.events.publishTo(LiveUpdate{Type: "call.vote", NestID: update.NestID, Vote: &update, At: database.Now()}, audience)
 }
 

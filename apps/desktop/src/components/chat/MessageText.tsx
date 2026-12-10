@@ -2,15 +2,20 @@ import { memo, useMemo, useState, type MouseEvent, type ReactNode } from "react"
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { toast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
-import { emojiOnlyCount, parseMessage, type Inline } from "@/lib/chat/format";
+import { emojiOnlyCount, parseLinks, parseMessage, type Inline } from "@/lib/chat/format";
 import { useHighlightedCode } from "@/lib/chat/highlight";
 import { removedNestText, type MentionResolver, type MentionTarget } from "@/lib/chat/mentions";
+import { isWebAddress } from "@/lib/chat/webAddress";
 import { cn } from "@/lib/utils";
 import { NestGlyph, PresenceDot } from "@/shells/ravenv1/atoms";
 import type { Presence } from "@/shells/ravenv1/state";
 
 /** Opens a web address in the person's browser, never inside Raven's own window. */
 export function openAddress(href: string) {
+  if (!isWebAddress(href)) {
+    toast({ title: "Couldn’t open the link", description: "Raven opens only web addresses (http and https).", tone: "error" });
+    return;
+  }
   // Not inside the desktop app (a browser preview): a new tab is the browser.
   if (!isTauri()) {
     window.open(href, "_blank", "noopener,noreferrer");
@@ -35,12 +40,15 @@ export interface MentionContext {
   onOpen?: (target: MentionTarget, id: string) => void;
 }
 
-/** A 12 or 14 px face that sits in a line of text. */
+/**
+ * A 12 or 14 px face that sits in a line of text. The initial is out of the flow: in it, the
+ * line would run through that small letter and the circle would hang lower than a picture.
+ */
 function Face({ id, name, presence, className }: { id: string; name: string; presence?: Presence; className?: string }) {
   const [failed, setFailed] = useState(false);
   return (
-    <span className={cn("relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent", className)} aria-hidden title={name}>
-      {failed ? null : <img src={api.userAvatarUrl(id)} alt="" draggable={false} className="h-full w-full rounded-full object-cover" onError={() => setFailed(true)} />}
+    <span className={cn("relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent text-[8px] font-semibold leading-none text-foreground/80", className)} aria-hidden title={name}>
+      {failed ? <bdi className="absolute inset-0 flex items-center justify-center">{Array.from(name.trim())[0]?.toUpperCase() ?? "R"}</bdi> : <img src={api.userAvatarUrl(id)} alt="" draggable={false} className="h-full w-full rounded-full object-cover" onError={() => setFailed(true)} />}
       {presence ? <PresenceDot presence={presence} className="absolute -bottom-0.5 -right-0.5 h-1.5 w-1.5 opacity-0 transition-opacity group-hover/mention:opacity-100" /> : null}
     </span>
   );
@@ -61,17 +69,21 @@ function Mention({ node, context }: { node: Extract<Inline, { type: "mention" }>
       );
     }
     const isMe = node.id === context.me;
+    // The gap is the face's: the name is isolated and reads in its own direction, so a margin
+    // at its start would fall on the far side of a Latin name in a Persian sentence.
     const inner = (
       <>
-        <Face id={node.id} name={person.name} presence={person.presence} className="translate-y-[2px]" />
-        <bdi className={cn("ml-1 font-medium decoration-subtle underline-offset-2 group-hover/mention:underline", isMe ? "font-semibold text-foreground" : "text-foreground")}>{person.name}</bdi>
+        <Face id={node.id} name={person.name} presence={person.presence} className="me-1 translate-y-[2px]" />
+        <bdi className={cn("font-medium decoration-subtle underline-offset-2 group-hover/mention:underline", isMe ? "font-semibold text-foreground" : "text-foreground")}>{person.name}</bdi>
       </>
     );
+    // A tinted chip, so a mention reads as a mention and not as plain text; yours is stronger.
+    const chip = cn("group/mention mx-px inline rounded-chip px-1.5 py-px transition-colors", isMe ? "bg-primary/25 hover:bg-primary/35" : "bg-primary/10 hover:bg-primary/20");
     return context.onOpen ? (
-      <button type="button" aria-label={`Open ${person.name}’s profile`} onClick={() => context.onOpen!(node.target, node.id)} className="group/mention inline rounded-chip text-start">
+      <button type="button" aria-label={`Open ${person.name}’s profile`} onClick={() => context.onOpen!(node.target, node.id)} className={cn(chip, "text-start")}>
         {inner}
       </button>
-    ) : <span className="group/mention">{inner}</span>;
+    ) : <span className={chip}>{inner}</span>;
   }
 
   const nest = context?.resolve.nest(node.target, node.id);
@@ -80,7 +92,7 @@ function Mention({ node, context }: { node: Extract<Inline, { type: "mention" }>
   const faces = nest.people.slice(0, 3);
   const inner = (
     <>
-      <NestGlyph kind={nest.kind} live={live} className={cn("h-3.5 w-3.5", live ? "text-live" : "text-subtle")} />
+      <NestGlyph kind={nest.kind} live={live} className={cn("h-3.5 w-3.5", live ? "text-foreground" : "text-subtle")} />
       <bdi className={cn("font-medium", nest.kind === "voice" && !live ? "text-muted-foreground" : "text-foreground")}>{nest.name}</bdi>
       {faces.length > 0 ? (
         <span className="ml-0.5 inline-flex items-center -space-x-1">
@@ -154,4 +166,13 @@ export const MessageText = memo(function MessageText({ body, className, mentions
       )}
     </div>
   );
+});
+
+/**
+ * A line that is not a message, such as a poll's question: web addresses open in the
+ * browser, and nothing else is read as formatting. No preview card is drawn for them.
+ */
+export const LinkedText = memo(function LinkedText({ text }: { text: string }) {
+  const nodes = useMemo(() => parseLinks(text), [text]);
+  return <>{renderInline(nodes)}</>;
 });

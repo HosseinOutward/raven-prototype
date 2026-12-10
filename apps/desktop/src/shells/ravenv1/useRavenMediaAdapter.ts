@@ -59,6 +59,8 @@ import {
   localVideoStatus,
   type LocalVideoStatus,
   microphonesToMuteBeforeJoin,
+  sourcesToMuteOnDeafen,
+  sourcesToRestoreAfterDeafen,
 } from "./mediaState";
 import { normalizeSelectedDeviceId, selectedDeviceIdForSource } from "@/lib/mediaDevicePreference";
 import { DeviceSwitchWatcher, devicesInUse } from "@/lib/deviceSwitch";
@@ -66,8 +68,11 @@ import { toast } from "@/components/ui/toast";
 import { studioJustFellBack, studioTooSlowNotice } from "@/lib/noiseSuppression";
 import { NestEntryCancelled } from "./nestEntry";
 import { presenceForActiveNest } from "./state";
-import { callStateCatchUp, callStateSupported, participantCallState } from "@/lib/callState";
+import { callStateCatchUp, callStateSupported, participantCallState, raisedHandSupported } from "@/lib/callState";
+import { hadTurn, NO_SPEECH, SPEECH_TICK_MS, trackSpeech } from "@/lib/raisedHand";
 import { rememberActiveNest } from "@/lib/crashRecovery";
+import { refusedForGood } from "@/lib/roomAccessView";
+import { desktopCallHost, type CallHost } from "@/lib/callHost";
 
 export type SelfMediaPreviewMode = SelfPreviewMode;
 
@@ -163,6 +168,8 @@ export interface RavenMediaAdapterState {
   localDeafened: boolean;
   /** A moderator muted you, or deafened you, which also mutes. LiveKit enforces it. */
   localServerMuted: boolean;
+  /** The space's owner lets you hear this call and send nothing to it. LiveKit enforces it too. */
+  localListenOnly: boolean;
   /** A moderator deafened you. Kept apart from your own deafen, which it returns to. */
   localServerDeafened: boolean;
   /** Whether you are marked "Back in a bit" for everyone in the call. */
@@ -171,7 +178,15 @@ export interface RavenMediaAdapterState {
   callVote: CallVoteState;
   /** False against a server that predates the shared call state. */
   awaySupported: boolean;
+  /** "I'd like to speak" is up. It lowers itself once you have spoken for a few seconds. */
+  localHand: boolean;
+  /** False against a server that predates raised hands. */
+  handSupported: boolean;
   deafenMode: DeafenMode;
+  /** While deafened, others' shared system and app audio keeps playing. */
+  deafenHearsSatellites: boolean;
+  /** While deafened, your own shared system and app audio keeps playing for others. */
+  deafenKeepsMySatellites: boolean;
   deafenSupported: boolean;
   outputMuteSupported: boolean;
   /** The user has picked something to share. Outside a call nothing is captured or sent. */
@@ -188,6 +203,8 @@ export interface RavenMediaAdapterState {
   windowSharing: boolean;
   appAudioCapturing: boolean;
   selectedMic: string | null;
+  /** Whether Raven may use a Bluetooth headset's microphone, which puts the headset in call mode. */
+  headsetCallMode: boolean;
   selectedCamera: string | null;
   selectedOutput: string | null;
   activeCameraProfile: VideoQualityProfile | null;
@@ -231,11 +248,15 @@ export interface RavenMediaAdapterState {
   toggleMic: () => Promise<void>;
   toggleCamera: () => Promise<void>;
   toggleDeafen: () => Promise<void>;
+  setDeafenHearsSatellites: (hear: boolean) => Promise<void>;
+  setDeafenKeepsMySatellites: (keep: boolean) => void;
   setAway: (away: boolean) => Promise<void>;
+  setHand: (hand: boolean) => Promise<void>;
   startScreenShare: () => Promise<void>;
   stopScreenShare: () => Promise<void>;
   refreshMediaDevices: () => Promise<void>;
   setMicDevice: (deviceId: string | null) => Promise<void>;
+  setHeadsetCallMode: (allowed: boolean) => Promise<void>;
   setOutputDevice: (deviceId: string | null) => Promise<void>;
   testOutputDevice: () => Promise<void>;
   setDeafenMode: (mode: DeafenMode) => Promise<void>;
@@ -279,8 +300,13 @@ export function useRavenMediaAdapter(
     presenceState?: UserPresenceState;
     presenceReachability?: UserReachability;
     localUserId?: string;
+    /** Whether you may only listen in this nest. Undefined when nothing says so. */
+    listenOnlyIn?: (nestId: string) => boolean | undefined;
+    /** The platform's share of a call, chosen by the shell. Desktop leaves it to the engines. */
+    callHost?: CallHost;
   } = {},
 ): RavenMediaAdapterState {
+  const callHost = options.callHost ?? desktopCallHost;
   const [phase, setPhase] = useState<MediaAdapterPhase>("idle");
   const [activeNestId, setActiveNestId] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -300,12 +326,15 @@ export function useRavenMediaAdapter(
   const [preferredCameraProfile, setPreferredCameraProfile] = useState<VideoQualityProfile>(DEFAULT_VIDEO_PROFILE);
   const initialSettings = useMemo(readMediaSettings, []);
   const [selectedMicPreference, setSelectedMicPreference] = useState<string | null>(initialSettings.selectedMic ?? null);
+  const [headsetCallMode, setHeadsetCallModeState] = useState(initialSettings.headsetCallMode ?? true);
   const [selfMediaPreviewMode, setSelfMediaPreviewModeState] = useState<SelfMediaPreviewMode>(initialSettings.selfMediaPreviewMode ?? "local");
   const [videoPresentationProfile, setVideoPresentationProfileState] = useState<VideoPresentationProfile>(initialSettings.videoPresentationProfile ?? "balanced");
   const [videoStreamEndpoint, setVideoStreamEndpoint] = useState<VideoStreamEndpoint | null>(null);
   const [selectedOutputPreference, setSelectedOutputPreference] = useState<string | null>(initialSettings.selectedOutput ?? null);
   const deviceSwitchRef = useRef(new DeviceSwitchWatcher());
   const [deafenMode, setDeafenModeState] = useState<DeafenMode>(initialSettings.deafenMode ?? "instant");
+  const [deafenHearsSatellites, setDeafenHearsSatellitesState] = useState(initialSettings.deafenHearsSatellites ?? false);
+  const [deafenKeepsMySatellites, setDeafenKeepsMySatellitesState] = useState(initialSettings.deafenKeepsMySatellites ?? true);
   const [networkActivitySettings, setNetworkActivitySettings] = useState<NetworkActivitySettings>(
     initialSettings.networkActivity ?? DEFAULT_NETWORK_ACTIVITY_SETTINGS,
   );
@@ -314,13 +343,27 @@ export function useRavenMediaAdapter(
   const [away, setAwayState] = useState(false);
   const [awaySupported, setAwaySupported] = useState(false);
   const awayRef = useRef(false);
+  const [hand, setHandState] = useState(false);
+  const [handSupported, setHandSupported] = useState(false);
+  const handRef = useRef(false);
+  // What the server said on joining, for the moment before the room and the call are
+  // fetched again and say it themselves.
+  const [joinedListenOnly, setJoinedListenOnly] = useState(false);
+  const joinedListenOnlyRef = useRef(false);
+  const listenOnlyInRef = useRef(options.listenOnlyIn);
+  listenOnlyInRef.current = options.listenOnlyIn;
+  const listenOnly = activeNestId != null && (options.listenOnlyIn?.(activeNestId) ?? joinedListenOnly);
+  const listenOnlyRef = useRef(listenOnly);
+  listenOnlyRef.current = listenOnly;
   /** The deafened value the server last confirmed for this participation. */
   const deafenSharedRef = useRef(false);
   const localUserIdRef = useRef(options.localUserId);
   localUserIdRef.current = options.localUserId;
   const [reconnecting, setReconnecting] = useState(false);
-  const deafenRef = useRef({ deafened: false, mode: deafenMode });
-  deafenRef.current = { deafened, mode: deafenMode };
+  const deafenRef = useRef({ deafened: false, mode: deafenMode, hearsSatellites: deafenHearsSatellites });
+  deafenRef.current = { deafened, mode: deafenMode, hearsSatellites: deafenHearsSatellites };
+  /** The local sources your own deafen muted, unmuted again on undeafen. Mutes live in the engine, so this outlives a reconnect. */
+  const deafenMutedSourcesRef = useRef<string[]>([]);
   const reconnectLoopRef = useRef<Promise<void> | null>(null);
   const mediaLossRef = useRef(false);
   const audioLostRef = useRef(false);
@@ -468,6 +511,8 @@ export function useRavenMediaAdapter(
     let cleanupVideo: (() => void) | null = null;
     let cleanupDevices: (() => void) | null = null;
     void Promise.allSettled([
+      // First, so no microphone is opened before the engine knows. It starts with call mode on.
+      initialSettings.headsetCallMode === false ? audioCommands.setHeadsetCallMode(false) : Promise.resolve(),
       audioCommands.getCapabilities().then((report) => mounted && setAudioCapabilities(report)),
       videoCommands.getCapabilities().then((report) => mounted && setVideoCapabilities(report)),
       videoCommands.getStreamEndpoint().then((endpoint) => mounted && setVideoStreamEndpoint(endpoint)),
@@ -518,7 +563,7 @@ export function useRavenMediaAdapter(
       cleanupVideo?.();
       cleanupDevices?.();
     };
-  }, [initialSettings.videoPresentationProfile, refreshMediaDevices, refreshNativeState]);
+  }, [initialSettings.headsetCallMode, initialSettings.videoPresentationProfile, refreshMediaDevices, refreshNativeState]);
 
   useEffect(() => {
     const sync = () => {
@@ -642,6 +687,8 @@ export function useRavenMediaAdapter(
    * reconnect loop itself only calls `connectMedia`, so the mic stays open across it.
    */
   const cleanupMediaOnly = useCallback(async () => {
+    // Release the host's call first, so no capture restarts during teardown.
+    await callHost.endCall().catch(() => undefined);
     const [audioResult, videoResult] = await Promise.allSettled([
       audioCommands.disconnectRoom(),
       videoCommands.disconnectRoom(),
@@ -650,7 +697,7 @@ export function useRavenMediaAdapter(
     const released = await audioCommands.setCallActive(false).catch(() => null);
     if (released) setAudioState(released);
     else if (audioResult.status === "fulfilled") setAudioState(audioResult.value);
-  }, []);
+  }, [callHost]);
 
   const muteLocalMicrophones = useCallback(async () => {
     let state = await audioCommands.getState();
@@ -671,7 +718,11 @@ export function useRavenMediaAdapter(
     setVideoState(state);
   }, []);
 
-  const applyVideoJoinDefaults = useCallback(async () => {
+  const applyVideoJoinDefaults = useCallback(async (sendNothing: boolean) => {
+    if (sendNothing) {
+      await stopLocalVideoSources(() => true);
+      return;
+    }
     if (!joinWithCameraOffRef.current && !joinWithoutScreenSharingRef.current) return;
     await stopLocalVideoSources((source) =>
       (joinWithCameraOffRef.current && source.kind === "camera") ||
@@ -684,8 +735,13 @@ export function useRavenMediaAdapter(
   const resetSharedCallState = useCallback(() => {
     awayRef.current = false;
     deafenSharedRef.current = false;
+    handRef.current = false;
+    joinedListenOnlyRef.current = false;
+    setJoinedListenOnly(false);
     setAwayState(false);
     setAwaySupported(false);
+    setHandState(false);
+    setHandSupported(false);
   }, []);
 
   /**
@@ -696,11 +752,20 @@ export function useRavenMediaAdapter(
    */
   const registerSession = useCallback(async (nestId: string) => {
     const { session } = await api.joinSession(nestId);
+    const own = participantCallState(session.participants, localUserIdRef.current ?? "");
+    joinedListenOnlyRef.current = own.listenOnly;
+    setJoinedListenOnly(own.listenOnly);
     const supported = callStateSupported(session);
     setAwaySupported(supported);
+    const handsHere = raisedHandSupported(session);
+    setHandSupported(handsHere);
+    if (!handsHere && handRef.current) {
+      handRef.current = false;
+      setHandState(false);
+    }
     if (!supported) return;
-    const server = participantCallState(session.participants, localUserIdRef.current ?? "");
-    const want = { away: awayRef.current, deafened: deafenRef.current.deafened };
+    const server = own;
+    const want = { away: awayRef.current, deafened: deafenRef.current.deafened, hand: handsHere ? handRef.current : server.hand };
     deafenSharedRef.current = want.deafened;
     const patch = callStateCatchUp(server, want);
     if (!patch) return;
@@ -744,6 +809,16 @@ export function useRavenMediaAdapter(
     return operation;
   }, [cleanupMediaOnly, nestLabel, onStateChanged, refreshNativeState, resetSharedCallState, setNonFatalError]);
 
+  /** The server will not let this person back in: end the call here and say so, once. */
+  const leaveRefused = useCallback((nestId: string, refusal: unknown) => {
+    if (activeNestRef.current !== nestId) return;
+    void leaveMediaSession().then(() => {
+      setNonFatalError(messageFromError(refusal, `You are no longer in this ${nestLabel}.`), "rtc_failure", "You left the call. Nobody there can hear or see you.");
+    });
+  }, [leaveMediaSession, nestLabel, setNonFatalError]);
+  const leaveRefusedRef = useRef(leaveRefused);
+  leaveRefusedRef.current = leaveRefused;
+
   useEffect(() => {
     const disconnectActiveNest = () => {
       const nestId = activeNestRef.current;
@@ -768,10 +843,11 @@ export function useRavenMediaAdapter(
     activeNestRef.current = null;
     if (nestId) void api.disconnectFromNest(nestId).catch(() => undefined);
     void Promise.allSettled([
+      callHost.endCall(),
       audioCommands.disconnectRoom().then(() => audioCommands.setCallActive(false)),
       videoCommands.disconnectRoom(),
     ]);
-  }, []);
+  }, [callHost]);
 
   useEffect(() => {
     if (!activeNestId) return;
@@ -783,6 +859,7 @@ export function useRavenMediaAdapter(
       requestController = new AbortController();
       const controller = requestController;
       const timeout = window.setTimeout(() => controller.abort(), NEST_HEARTBEAT_TIMEOUT_MS);
+      let rejoining = false;
       try {
         const result = await api.presenceHeartbeat(controller.signal, true, activeNestId);
         // The supervisor's rejoin registers the session itself; doing it here at the same
@@ -796,15 +873,19 @@ export function useRavenMediaAdapter(
           // The server timed this client out of the Nest (a stalled network, a sleeping
           // laptop) while its media stayed connected. Put the membership back so the
           // others see who they are talking to.
+          rejoining = true;
           await api.joinNest(activeNestId);
+          rejoining = false;
           await registerSessionRef.current(activeNestId);
           await api.joinNestPresence(activeNestId);
           const nextPresence = presenceForActiveNest(presenceRef.current);
           await api.updatePresence(nextPresence.state, nextPresence.reachability, activeNestId);
           await onStateChangedRef.current?.();
         }
-      } catch {
-        // Presence expiry is server-owned; retry after the normal interval.
+      } catch (err) {
+        // Presence expiry is server-owned; retry after the normal interval. Unless the
+        // server put this person out and will not have them back: then the call is over.
+        if (rejoining && !cancelled && refusedForGood(err)) leaveRefusedRef.current(activeNestId, err);
       } finally {
         window.clearTimeout(timeout);
         if (requestController === controller) requestController = null;
@@ -841,6 +922,7 @@ export function useRavenMediaAdapter(
       let nextAudioState = await audioCommands.connectRoom(rtcServerUrl || audioToken.url, audioToken.token);
       checkpoint();
       const deafen = deafenRef.current;
+      nextAudioState = await audioCommands.setDeafenKeepsSatellites(deafen.hearsSatellites);
       nextAudioState = await audioCommands.setRemoteAudioReceiving(!(deafen.deafened && deafen.mode === "bandwidthSaver"));
       nextAudioState = await audioCommands.setOutputMuted(deafen.deafened);
       setAudioState(nextAudioState);
@@ -923,15 +1005,25 @@ export function useRavenMediaAdapter(
 
           // Native sidecars reconcile and publish existing sources as soon as they
           // connect, so join defaults must be enforced before either sidecar joins.
-          await guard(applyVideoJoinDefaults());
-          if (alwaysJoinMutedRef.current || options?.muted) await guard(muteLocalMicrophones());
+          const onlyListening = listenOnlyInRef.current?.(nestId) === true;
+          await guard(applyVideoJoinDefaults(onlyListening));
+          if (alwaysJoinMutedRef.current || options?.muted || onlyListening) await guard(muteLocalMicrophones());
+
+          // Only a user-initiated Nest entry opens the host's call. Reconnects reuse it
+          // and cannot revive a call the host ended.
+          await guard(callHost.beginCall());
 
           // Open local capture before connecting, so a microphone kept from an earlier
           // call is already running when its track is published. A device that fails to
-          // open is reported on its strip and retried; it must not fail the join.
-          await guard(audioCommands.setCallActive(true).catch(() => undefined));
+          // open is reported on its strip and retried; it must not fail the join. Where you
+          // may only listen the call starts after connecting, when the engine knows that
+          // publishing is taken away and opens no microphone for it.
+          if (!onlyListening) await guard(audioCommands.setCallActive(true).catch(() => undefined));
           await guard(connectMedia(nestId, attempt));
-          await guard(prepareMicrophoneRef.current().catch(() => undefined));
+          if (onlyListening) await guard(audioCommands.setCallActive(true).catch(() => undefined));
+          if (!(listenOnlyInRef.current?.(nestId) ?? joinedListenOnlyRef.current)) {
+            await guard(prepareMicrophoneRef.current().catch(() => undefined));
+          }
 
           attempt.committed = true;
           activeNestRef.current = nestId;
@@ -953,7 +1045,7 @@ export function useRavenMediaAdapter(
             await onStateChanged?.();
             throw new NestEntryCancelled();
           }
-          if (err instanceof ApiError && err.status === 403) {
+          if (err instanceof ApiError && (err.status === 403 || refusedForGood(err))) {
             // The server said no, for example after a vote. Nothing is wrong with the
             // connection or a device, so only the reason is shown.
             setError(err.message);
@@ -977,7 +1069,7 @@ export function useRavenMediaAdapter(
       work.catch(() => undefined);
       return Promise.race([work, aborted]);
     },
-    [applyVideoJoinDefaults, cleanupMediaOnly, connectMedia, leaveMediaSession, muteLocalMicrophones, nestLabel, onStateChanged, refreshMediaDevices, refreshNativeState, resetSharedCallState, setNonFatalError],
+    [applyVideoJoinDefaults, callHost, cleanupMediaOnly, connectMedia, leaveMediaSession, muteLocalMicrophones, nestLabel, onStateChanged, refreshMediaDevices, refreshNativeState, resetSharedCallState, setNonFatalError],
   );
 
   const cancelMediaJoin = useCallback(() => {
@@ -987,6 +1079,17 @@ export function useRavenMediaAdapter(
     // The teardown continues in the background; the call is already not "joining".
     setPhase((current) => (current === "joining" ? "idle" : current));
   }, []);
+
+  // The host can end the call itself (MobileNative going to the background), and a
+  // granted permission can reveal devices such as cameras.
+  useEffect(() => callHost.subscribe({
+    onEnded: () => {
+      cancelMediaJoin();
+      setReconnecting(false);
+      if (activeNestRef.current) void leaveMediaSession();
+    },
+    onChanged: () => void refreshMediaDevices(),
+  }), [callHost, cancelMediaJoin, leaveMediaSession, refreshMediaDevices]);
 
   // --- Session supervisor --------------------------------------------------------------
   // LiveKit retries a dropped connection by itself for a while. When it gives up, or the
@@ -1035,9 +1138,12 @@ export function useRavenMediaAdapter(
         if (!pending.audio && !pending.video && !pending.session) break;
         await waitForDelayOrOnline(mediaReconnectDelayMs(attempt));
         if (activeNestRef.current !== nestId) break;
+        let refusedRejoin = false;
         try {
           // Membership may have lapsed while the connection was down.
-          await api.joinNest(nestId).catch(() => undefined);
+          await api.joinNest(nestId).catch((err: unknown) => {
+            refusedRejoin = refusedForGood(err);
+          });
           await connectMedia(nestId, left, pending);
           if (activeNestRef.current !== nestId) {
             // The user left while this attempt was in flight.
@@ -1047,10 +1153,16 @@ export function useRavenMediaAdapter(
           await refreshNativeState();
           await Promise.resolve(onStateChangedRef.current?.()).catch(() => undefined);
           break;
-        } catch {
+        } catch (err) {
           if (activeNestRef.current !== nestId) {
             // Cancelled by a leave: undo whatever this attempt connected.
             await cleanupMediaOnly();
+            break;
+          }
+          if (refusedRejoin && refusedForGood(err)) {
+            // Refused the room and a token for it: access was taken away. Trying again
+            // would only say "Reconnecting…" for ever.
+            leaveRefusedRef.current(nestId, err);
             break;
           }
           attempt += 1;
@@ -1103,21 +1215,40 @@ export function useRavenMediaAdapter(
    * retained from an earlier session keeps whatever state it already had.
    */
   const prepareMicrophone = useCallback(async () => {
-    if (!audioCapabilities?.supportsMicrophone) return;
+    if (!audioCapabilities?.supportsMicrophone || !callHost.capturePermitted("microphone")) return;
     const mic = await ensureDefaultMic();
     if (mic.publishedTrack) return;
     if (!mic.channelStrip.mute.muted) await audioCommands.setLocalChannelMute(mic.id, true);
     setAudioState(await audioCommands.publishAudioSource(mic.id));
-  }, [audioCapabilities?.supportsMicrophone, ensureDefaultMic]);
+  }, [audioCapabilities?.supportsMicrophone, callHost, ensureDefaultMic]);
   prepareMicrophoneRef.current = prepareMicrophone;
 
+  // Prepare the signal before entering (design §6.3): the microphone source exists from
+  // the start, carrying the chosen device and remembered processing, so the dock, the
+  // Mixer and the switches show it outside a call. Nothing is captured or published until
+  // a call or the Mixer asks for it, and joining finds the source already configured.
+  const micReadyRef = useRef(false);
+  const supportsMicrophone = audioCapabilities?.supportsMicrophone === true;
+  useEffect(() => {
+    if (!supportsMicrophone || micReadyRef.current) return;
+    micReadyRef.current = true;
+    void ensureDefaultMic().catch(() => {
+      micReadyRef.current = false;
+    });
+  }, [ensureDefaultMic, supportsMicrophone]);
+
   const publishMic = useCallback(async () => {
+    if (listenOnlyRef.current) return;
     setError("");
     if (!audioCapabilities?.supportsMicrophone) {
       setNonFatalError("Microphone capture is not supported on this system.", "unsupported", "Use a supported OS/audio backend or add another audio source in the mixer.");
       return;
     }
     try {
+      if (!(await callHost.requestCapture("microphone"))) {
+        setNonFatalError("Raven does not have microphone permission.", "permission_denied", "Allow microphone access in app permissions, or continue listening.");
+        return;
+      }
       const primaryMic = await ensureDefaultMic();
       const sources = micSources.length ? [primaryMic, ...micSources.slice(1)] : [primaryMic];
       let state: AudioMixerState | null = null;
@@ -1129,7 +1260,7 @@ export function useRavenMediaAdapter(
     } catch (err) {
       setNonFatalError(classifyMediaError(err, "Microphone could not be published").message, classifyMediaError(err).kind, "Check microphone permission or pick another input device.");
     }
-  }, [audioCapabilities?.supportsMicrophone, ensureDefaultMic, micSources, setNonFatalError]);
+  }, [audioCapabilities?.supportsMicrophone, callHost, ensureDefaultMic, micSources, setNonFatalError]);
 
   const unpublishMic = useCallback(async () => {
     setError("");
@@ -1160,20 +1291,14 @@ export function useRavenMediaAdapter(
     }
   }, [micSources, setNonFatalError]);
 
-  const serverMuted = audioState?.session.publishRevoked === true;
+  // LiveKit takes publishing away for both a server mute and listening only.
+  const publishRevoked = audioState?.session.publishRevoked === true;
+  const serverMuted = publishRevoked && !listenOnly;
   const serverDeafened = audioState?.session.subscribeRevoked === true;
 
-  const toggleMic = useCallback(async () => {
-    if (serverMuted) return;
-    // Heard at once, as the answer to the click or hotkey. Only in a call: the engine
-    // drops it when no call is playing.
-    void audioCommands.playSoundCue(localMicOn ? "mute" : "unmute").catch(() => undefined);
-    if (localMicOn) {
-      await muteMic();
-    } else {
-      await publishMic();
-    }
-  }, [localMicOn, muteMic, publishMic, serverMuted]);
+  // Defined below, after deafen, which turning the mic on can undo.
+  const toggleMicRef = useRef<() => Promise<void>>(async () => undefined);
+  const toggleMic = useCallback(() => toggleMicRef.current(), []);
 
   const setMicDevice = useCallback(async (deviceId: string | null) => {
     setError("");
@@ -1191,7 +1316,34 @@ export function useRavenMediaAdapter(
     }
   }, [ensureDefaultMic, saveMediaSettings, setNonFatalError]);
 
+  const setHeadsetCallMode = useCallback(async (allowed: boolean) => {
+    setError("");
+    try {
+      // The microphone may move to another device, which is the user's doing.
+      deviceSwitchRef.current.notePick("microphone", Date.now());
+      await audioCommands.setHeadsetCallMode(allowed);
+      setHeadsetCallModeState(allowed);
+      saveMediaSettings({ headsetCallMode: allowed });
+    } catch (err) {
+      setNonFatalError(messageFromError(err, "Headset call mode could not be changed"), "capture_failure", "Try again, or pick another microphone.");
+    }
+  }, [saveMediaSettings, setNonFatalError]);
+
+  /** Camera permission from the host. False means denied or failed, already reported. */
+  const requestCameraAccess = useCallback(async () => {
+    try {
+      const granted = await callHost.requestCapture("camera");
+      if (!granted) setNonFatalError("Raven does not have camera permission.", "permission_denied", "Allow camera access in app permissions, or continue without video.");
+      return granted;
+    } catch (err) {
+      const classified = classifyMediaError(err, "Camera permission could not be checked");
+      setNonFatalError(classified.message, classified.kind, "Check camera permission in app permissions.");
+      return false;
+    }
+  }, [callHost, setNonFatalError]);
+
   const startCamera = useCallback(async (camera: CameraDevice, profile: VideoQualityProfile = DEFAULT_VIDEO_PROFILE) => {
+    if (listenOnlyRef.current) return;
     setError("");
     setPreferredCameraId(camera.id);
     setPreferredCameraProfile(profile);
@@ -1200,13 +1352,14 @@ export function useRavenMediaAdapter(
       return;
     }
     try {
+      if (!(await requestCameraAccess())) return;
       if (cameraSource) await videoCommands.stopSource(cameraSource.id);
       setVideoState(await videoCommands.startCamera(camera.id, camera.name || "Camera", profile));
     } catch (err) {
       const classified = classifyMediaError(err, "Camera could not be started");
       setNonFatalError(classified.message, classified.kind, "Check camera permission or choose another camera.");
     }
-  }, [cameraSource, setNonFatalError, videoCapabilities?.supportsCamera]);
+  }, [cameraSource, setNonFatalError, requestCameraAccess, videoCapabilities?.supportsCamera]);
 
   const setCameraDevice = useCallback(async (deviceId: string | null) => {
     setError("");
@@ -1254,6 +1407,9 @@ export function useRavenMediaAdapter(
       await stopCamera();
       return;
     }
+    if (listenOnlyRef.current) return;
+    // Ask before enumerating: MobileNative's CameraX may list no devices until granted.
+    if (!(await requestCameraAccess())) return;
     const listedCameras = cameras.length ? cameras : await videoCommands.listCameras();
     const camera = listedCameras.find((candidate) => candidate.id === preferredCameraId) ?? listedCameras[0];
     if (!camera) {
@@ -1261,7 +1417,7 @@ export function useRavenMediaAdapter(
       return;
     }
     await startCamera(camera, preferredCameraProfile);
-  }, [cameras, localCameraEnabled, preferredCameraId, preferredCameraProfile, setNonFatalError, startCamera, stopCamera]);
+  }, [cameras, localCameraEnabled, preferredCameraId, preferredCameraProfile, setNonFatalError, requestCameraAccess, startCamera, stopCamera]);
 
   const setRemoteAudioReceiving = useCallback(async (enabled: boolean) => {
     try {
@@ -1285,6 +1441,27 @@ export function useRavenMediaAdapter(
     await setRemoteAudioReceiving(!(nextDeafened && mode === "bandwidthSaver"));
   }, [setRemoteAudioReceiving]);
 
+  /** Your own deafen mutes your mic, and your shared audio unless you keep sharing it. */
+  const muteForDeafen = useCallback(async () => {
+    let state = await audioCommands.getState();
+    const muted = sourcesToMuteOnDeafen(state.localSources, deafenKeepsMySatellites);
+    for (const sourceId of muted) state = await audioCommands.setLocalChannelMute(sourceId, true);
+    deafenMutedSourcesRef.current = muted;
+    setAudioState(state);
+  }, [deafenKeepsMySatellites]);
+
+  /** Undeafening puts back what the deafen muted, and nothing you muted yourself. */
+  const restoreAfterDeafen = useCallback(async () => {
+    const mutedByDeafen = deafenMutedSourcesRef.current;
+    deafenMutedSourcesRef.current = [];
+    if (!mutedByDeafen.length) return;
+    let state = await audioCommands.getState();
+    for (const sourceId of sourcesToRestoreAfterDeafen(state.localSources, mutedByDeafen, state.session.publishRevoked)) {
+      state = await audioCommands.setLocalChannelMute(sourceId, false);
+    }
+    setAudioState(state);
+  }, []);
+
   const toggleDeafen = useCallback(async () => {
     if (serverDeafened) return;
     const nextDeafened = !deafened;
@@ -1300,8 +1477,48 @@ export function useRavenMediaAdapter(
         "unsupported",
         "Try again, or leave and rejoin media.",
       );
+      return;
     }
-  }, [applyDeafenStrategy, deafenMode, deafened, setNonFatalError]);
+    try {
+      if (nextDeafened) await muteForDeafen();
+      else await restoreAfterDeafen();
+    } catch (err) {
+      setNonFatalError(
+        messageFromError(err, nextDeafened ? "Your microphone could not be muted" : "Your microphone could not be turned back on"),
+        "publish_failure",
+        nextDeafened ? "Mute your microphone yourself." : "Turn your microphone on yourself.",
+      );
+    }
+  }, [applyDeafenStrategy, deafenMode, deafened, muteForDeafen, restoreAfterDeafen, setNonFatalError]);
+
+  // Turning the mic on while deafened undeafens too: you asked to be heard, so you hear.
+  toggleMicRef.current = async () => {
+    if (publishRevoked || (listenOnly && !localMicOn)) return;
+    // Heard at once, as the answer to the click or hotkey. Only in a call: the engine
+    // drops it when no call is playing.
+    void audioCommands.playSoundCue(localMicOn ? "mute" : "unmute").catch(() => undefined);
+    if (localMicOn) {
+      await muteMic();
+      return;
+    }
+    if (deafened && !serverDeafened) await toggleDeafen();
+    await publishMic();
+  };
+
+  const setDeafenHearsSatellites = useCallback(async (hear: boolean) => {
+    setDeafenHearsSatellitesState(hear);
+    saveMediaSettings({ deafenHearsSatellites: hear });
+    try {
+      setAudioState(await audioCommands.setDeafenKeepsSatellites(hear));
+    } catch (err) {
+      setNonFatalError(messageFromError(err, "Shared audio could not be changed"), "unsupported", "Try again, or leave and rejoin media.");
+    }
+  }, [saveMediaSettings, setNonFatalError]);
+
+  const setDeafenKeepsMySatellites = useCallback((keep: boolean) => {
+    setDeafenKeepsMySatellitesState(keep);
+    saveMediaSettings({ deafenKeepsMySatellites: keep });
+  }, [saveMediaSettings]);
 
   // Others only need to know that you can't hear them. Quick toggles collapse to the
   // last value, and a failed send is not worth interrupting the user for.
@@ -1322,6 +1539,11 @@ export function useRavenMediaAdapter(
     if (!nestId || !awaySupported || awayRef.current === next) return;
     awayRef.current = next;
     setAwayState(next);
+    // The server lowers a hand when you step away; do the same here so it answers at once.
+    if (next && handRef.current) {
+      handRef.current = false;
+      setHandState(false);
+    }
     try {
       await api.setCallState(nestId, { away: next });
     } catch (err) {
@@ -1339,6 +1561,29 @@ export function useRavenMediaAdapter(
     }
   }, [awaySupported, nestLabel, setNonFatalError]);
 
+  const setHand = useCallback(async (next: boolean) => {
+    const nestId = activeNestRef.current;
+    if (!nestId || !handSupported || handRef.current === next) return;
+    if (next && awayRef.current) void setAway(false);
+    handRef.current = next;
+    setHandState(next);
+    try {
+      await api.setCallState(nestId, { hand: next });
+    } catch (err) {
+      if (handRef.current === next && activeNestRef.current === nestId) {
+        handRef.current = !next;
+        setHandState(!next);
+      }
+      setNonFatalError(
+        messageFromError(err, "Your hand could not be shared"),
+        "rtc_failure",
+        next
+          ? `Others in the ${nestLabel} can't see that you'd like to speak. Try again.`
+          : `Others in the ${nestLabel} may still see your hand up. Try again.`,
+      );
+    }
+  }, [handSupported, nestLabel, setAway, setNonFatalError]);
+
   // Back in a bit clears itself when you come back: unmuting, or talking with the mic on.
   const localSpeaking = Boolean(options.localUserId && speakingActivity[options.localUserId]?.speaking);
   const micWasEnabledRef = useRef(localMicEnabled);
@@ -1347,6 +1592,21 @@ export function useRavenMediaAdapter(
     micWasEnabledRef.current = localMicEnabled;
     if (awayRef.current && localMicEnabled && (unmuted || localSpeaking)) void setAway(false);
   }, [localMicEnabled, localSpeaking, setAway]);
+
+  // A raised hand lowers itself once you have had your turn: a few seconds of your own
+  // speech with the mic live. Speech while muted or server-muted is not heard, so it
+  // does not count.
+  const localSpeakingRef = useRef(localSpeaking);
+  localSpeakingRef.current = localSpeaking;
+  useEffect(() => {
+    if (!hand || !localMicEnabled || publishRevoked) return;
+    let run = NO_SPEECH;
+    const timer = window.setInterval(() => {
+      run = trackSpeech(run, localSpeakingRef.current, Date.now());
+      if (hadTurn(run)) void setHand(false);
+    }, SPEECH_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [hand, localMicEnabled, publishRevoked, setHand]);
 
   const setOutputDevice = useCallback(async (deviceId: string | null) => {
     setError("");
@@ -1413,6 +1673,7 @@ export function useRavenMediaAdapter(
     withAudio: boolean,
     profile: VideoQualityProfile = DEFAULT_VIDEO_PROFILE,
   ) => {
+    if (listenOnlyRef.current) return;
     setError("");
     if (!videoCapabilities || (!videoCapabilities.supportsDisplayCapture && !videoCapabilities.supportsWindowCapture)) {
       setNonFatalError("Screen sharing is not supported on this system.", "unsupported", "Use a supported OS screen capture backend.");
@@ -1439,6 +1700,7 @@ export function useRavenMediaAdapter(
     withAudio: boolean,
     profile: VideoQualityProfile = DEFAULT_VIDEO_PROFILE,
   ) => {
+    if (listenOnlyRef.current) return;
     setError("");
     if (!videoCapabilities?.supportsWindowCapture) {
       setNonFatalError("Window capture is not supported on this system.", "unsupported", "Use display sharing if available.");
@@ -1464,6 +1726,7 @@ export function useRavenMediaAdapter(
   }, [screenSource, setNonFatalError, videoCapabilities]);
 
   const startScreenShare = useCallback(async () => {
+    if (listenOnlyRef.current) return;
     const display = displays[0] ?? (await videoCommands.listDisplays())[0];
     if (!display) {
       setNonFatalError("No shareable display is available.", "missing_device", "Open the source picker or check OS screen capture permission.");
@@ -1480,6 +1743,27 @@ export function useRavenMediaAdapter(
       setNonFatalError(messageFromError(err, "Screen sharing could not be stopped"), "capture_failure", "Try stopping share again or leave the media session.");
     }
   }, [screenSource, setNonFatalError]);
+
+  // Where you may only listen nothing of yours is sent, whatever was on when that began or
+  // was still starting then. The server refuses it as well; this keeps the devices closed
+  // and what the dock says true. Lifting it opens nothing: each is turned on again by hand.
+  const hasLocalVideo = (videoState?.localSources.length ?? 0) > 0;
+  const sendsNothing = listenOnly && phase === "connected";
+  useEffect(() => {
+    if (!sendsNothing || !hasLocalVideo) return;
+    void stopLocalVideoSources(() => true).catch(() => void refreshNativeState());
+  }, [hasLocalVideo, refreshNativeState, sendsNothing, stopLocalVideoSources]);
+  useEffect(() => {
+    if (!sendsNothing || !localMicEnabled) return;
+    void muteLocalMicrophones().catch(() => undefined);
+  }, [localMicEnabled, muteLocalMicrophones, sendsNothing]);
+  const sentNothingRef = useRef(false);
+  useEffect(() => {
+    const lifted = sentNothingRef.current && !sendsNothing && phase === "connected";
+    sentNothingRef.current = sendsNothing;
+    // Muted and published, as on a normal join, so the first unmute is instant.
+    if (lifted) void prepareMicrophone().catch(() => undefined);
+  }, [phase, prepareMicrophone, sendsNothing]);
 
   const setMicProcessing = useCallback(async (processing: WebRtcAudioProcessingSettings) => {
     setError("");
@@ -1566,11 +1850,16 @@ export function useRavenMediaAdapter(
     cameraStatus,
     localDeafened: deafened,
     localServerMuted: serverMuted,
+    localListenOnly: listenOnly,
     localServerDeafened: serverDeafened,
     localAway: away,
+    localHand: hand,
+    handSupported,
     callVote,
     awaySupported,
     deafenMode,
+    deafenHearsSatellites,
+    deafenKeepsMySatellites,
     deafenSupported: true,
     outputMuteSupported: false,
     screenSharing,
@@ -1580,6 +1869,7 @@ export function useRavenMediaAdapter(
     windowSharing,
     appAudioCapturing,
     selectedMic: selectedDeviceIdForSource(micSources[0]?.captureDeviceId, selectedMicPreference),
+    headsetCallMode,
     selectedCamera: cameraSource?.targetId ?? preferredCameraId,
     selectedOutput,
     activeCameraProfile: cameraSource?.profile ?? null,
@@ -1618,11 +1908,15 @@ export function useRavenMediaAdapter(
     toggleMic,
     toggleCamera,
     toggleDeafen,
+    setDeafenHearsSatellites,
+    setDeafenKeepsMySatellites,
     setAway,
+    setHand,
     startScreenShare,
     stopScreenShare,
     refreshMediaDevices,
     setMicDevice,
+    setHeadsetCallMode,
     setOutputDevice,
     testOutputDevice,
     setDeafenMode,
@@ -1713,11 +2007,14 @@ function classifyMediaError(error: unknown, fallback = "Media action failed"): M
 type MediaSettings = {
   selectedMic?: string | null;
   selectedOutput?: string | null;
+  headsetCallMode?: boolean;
   noiseSuppression?: NoiseSuppressionMode;
   noiseSuppressionDepth?: NoiseSuppressionDepth;
   echoCancellation?: boolean;
   autoGainControl?: boolean;
   deafenMode?: DeafenMode;
+  deafenHearsSatellites?: boolean;
+  deafenKeepsMySatellites?: boolean;
   networkActivity?: NetworkActivitySettings;
   soundCues?: SoundCueSettings;
   selfMediaPreviewMode?: SelfMediaPreviewMode;
@@ -1732,11 +2029,14 @@ export function readMediaSettings(): MediaSettings {
     return {
       selectedMic: normalizeSelectedDeviceId(parsed.selectedMic),
       selectedOutput: typeof parsed.selectedOutput === "string" ? parsed.selectedOutput : null,
+      headsetCallMode: typeof parsed.headsetCallMode === "boolean" ? parsed.headsetCallMode : undefined,
       noiseSuppression: isNoiseSuppressionMode(parsed.noiseSuppression) ? parsed.noiseSuppression : undefined,
       noiseSuppressionDepth: isNoiseSuppressionDepth(parsed.noiseSuppressionDepth) ? parsed.noiseSuppressionDepth : undefined,
       echoCancellation: typeof parsed.echoCancellation === "boolean" ? parsed.echoCancellation : undefined,
       autoGainControl: typeof parsed.autoGainControl === "boolean" ? parsed.autoGainControl : undefined,
       deafenMode: isDeafenMode(parsed.deafenMode) ? parsed.deafenMode : "instant",
+      deafenHearsSatellites: typeof parsed.deafenHearsSatellites === "boolean" ? parsed.deafenHearsSatellites : undefined,
+      deafenKeepsMySatellites: typeof parsed.deafenKeepsMySatellites === "boolean" ? parsed.deafenKeepsMySatellites : undefined,
       networkActivity: normalizeNetworkActivitySettings(parsed.networkActivity),
       soundCues: normalizeSoundCueSettings(parsed.soundCues),
       selfMediaPreviewMode: isSelfMediaPreviewMode(parsed.selfMediaPreviewMode) ? parsed.selfMediaPreviewMode : "local",

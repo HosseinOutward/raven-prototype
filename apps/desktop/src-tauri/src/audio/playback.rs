@@ -131,11 +131,30 @@ pub struct RenderCursor {
 }
 
 impl RenderReference {
+    #[cfg(test)]
     pub(crate) fn push_stereo(&self, interleaved_stereo: &[f32], sample_rate: u32) {
         if interleaved_stereo.is_empty() || sample_rate == 0 {
             return;
         }
-        let mut ring = self.lock_ring();
+        Self::append(&mut self.lock_ring(), interleaved_stereo, sample_rate);
+    }
+
+    /// [`Self::push_stereo`] for the device callback: never waits. False when a capture
+    /// thread holds the ring, and the caller keeps the block to push with the next one.
+    fn try_push_stereo(&self, interleaved_stereo: &[f32], sample_rate: u32) -> bool {
+        if interleaved_stereo.is_empty() || sample_rate == 0 {
+            return true;
+        }
+        let mut ring = match self.ring.try_lock() {
+            Ok(ring) => ring,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(_)) => self.lock_ring(),
+        };
+        Self::append(&mut ring, interleaved_stereo, sample_rate);
+        true
+    }
+
+    fn append(ring: &mut RenderRing, interleaved_stereo: &[f32], sample_rate: u32) {
         if ring.sample_rate != sample_rate {
             ring.samples.clear();
             ring.sample_rate = sample_rate;
@@ -378,6 +397,8 @@ struct TrackIncoming {
 #[derive(Debug, Default)]
 struct TrackFeed {
     incoming: Mutex<TrackIncoming>,
+    /// Shared system or app audio, not a voice. Satellites can stay audible while deafened.
+    satellite: bool,
 }
 
 /// A track as the callback sees it: its feed and the playout buffer only it touches.
@@ -400,6 +421,8 @@ struct MixBus {
     cues: Mutex<CueVoices>,
     sample_rate: AtomicU32,
     muted: AtomicBool,
+    /// Deafen leaves satellites (shared system and app audio) playing; only voices go silent.
+    keep_satellites_when_muted: AtomicBool,
     /// The output volume as linear gain (`f32` bits), shared with the cues and the test
     /// tone that play outside the bus.
     volume: AtomicU32,
@@ -450,6 +473,7 @@ impl Default for MixBus {
             cues: Mutex::new(CueVoices::default()),
             sample_rate: AtomicU32::new(48_000),
             muted: AtomicBool::new(false),
+            keep_satellites_when_muted: AtomicBool::new(false),
             volume: AtomicU32::new(1.0_f32.to_bits()),
             meter: Mutex::new(BusMeterWindow::default()),
         }
@@ -465,10 +489,16 @@ impl MixBus {
         self.tracks.lock().ok()?.get(key).cloned()
     }
 
-    fn ensure_track(&self, key: &str) {
+    fn ensure_track(&self, key: &str, satellite: bool) {
         if let Ok(mut tracks) = self.tracks.lock() {
             if !tracks.contains_key(key) {
-                tracks.insert(key.to_string(), Arc::default());
+                tracks.insert(
+                    key.to_string(),
+                    Arc::new(TrackFeed {
+                        satellite,
+                        ..TrackFeed::default()
+                    }),
+                );
                 self.tracks_version.fetch_add(1, Ordering::Release);
             }
         }
@@ -535,6 +565,26 @@ impl MixBus {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
     }
 
+    /// The gain voices ramp toward: silent while deafened.
+    fn voice_target(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// The gain satellites ramp toward: silent while deafened unless the listener keeps them.
+    fn satellite_target(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed)
+            && !self.keep_satellites_when_muted.load(Ordering::Relaxed)
+        {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
     fn take_meter(&self) -> MeterState {
         self.meter
             .lock()
@@ -553,18 +603,22 @@ struct BusRenderer {
     tracks: Vec<RenderTrack>,
     tracks_version: u64,
     master_gain: f32,
+    /// The deafen ramp for satellites, which may stay up while voices go silent.
+    satellite_gain: f32,
+    /// Satellites are summed here so their own ramp touches only them. Reserved up front.
+    satellite_mix: Vec<f32>,
     volume: VolumeRamp,
     limiter_gain: f32,
+    /// Played audio the echo reference was busy for, pushed ahead of the next block so
+    /// the canceller still sees one unbroken stream. Capacity is reserved up front.
+    reference_backlog: Vec<f32>,
 }
 
 impl BusRenderer {
     fn new(bus: Arc<MixBus>, reference: Arc<RenderReference>, sample_rate: u32) -> Self {
         let bus_volume = bus.volume_gain();
-        let master_gain = if bus.muted.load(Ordering::Relaxed) {
-            0.0
-        } else {
-            1.0
-        };
+        let master_gain = bus.voice_target();
+        let satellite_gain = bus.satellite_target();
         Self {
             bus,
             reference,
@@ -574,9 +628,43 @@ impl BusRenderer {
             // Never a real version, so the first callback reads the registry.
             tracks_version: u64::MAX,
             master_gain,
+            satellite_gain,
+            satellite_mix: Vec::with_capacity(reference_backlog_cap(sample_rate)),
             volume: VolumeRamp::new(bus_volume),
             limiter_gain: 1.0,
+            reference_backlog: Vec::with_capacity(reference_backlog_cap(sample_rate)),
         }
+    }
+
+    /// Hand the played block to the echo reference without waiting on a capture thread
+    /// that is reading it. A busy ring keeps the block for the next callback; a backlog
+    /// that would outgrow its reserved space (the reader is stuck) drops its oldest audio,
+    /// which the reader treats like any other gap.
+    fn push_reference(&mut self, out: &[f32]) {
+        if self.reference_backlog.is_empty() {
+            if self.reference.try_push_stereo(out, self.sample_rate) {
+                return;
+            }
+        } else if self
+            .reference
+            .try_push_stereo(&self.reference_backlog, self.sample_rate)
+        {
+            self.reference_backlog.clear();
+            if self.reference.try_push_stereo(out, self.sample_rate) {
+                return;
+            }
+        }
+        let cap = self.reference_backlog.capacity();
+        let overflow = (self.reference_backlog.len() + out.len()).saturating_sub(cap);
+        if overflow > 0 {
+            let overflow = overflow.min(self.reference_backlog.len());
+            let overflow = overflow - overflow % BUS_CHANNELS;
+            self.reference_backlog.drain(..overflow);
+        }
+        let room = cap.saturating_sub(self.reference_backlog.len());
+        let take = out.len().min(room) - out.len().min(room) % BUS_CHANNELS;
+        self.reference_backlog
+            .extend_from_slice(&out[out.len() - take..]);
     }
 
     /// Match the callback's track list to the registry. A busy registry is retried on the
@@ -609,6 +697,9 @@ impl BusRenderer {
     /// Fill `out` (interleaved stereo, pre-zeroed) with the mixed bus.
     fn render(&mut self, out: &mut [f32]) {
         self.refresh_tracks();
+        // Within the reserved capacity unless the device hands a block over 100 ms.
+        self.satellite_mix.clear();
+        self.satellite_mix.resize(out.len(), 0.0);
         for track in &mut self.tracks {
             // A reader mid-append is taken on the next callback; the cushion covers it.
             if let Ok(mut incoming) = track.feed.incoming.try_lock() {
@@ -620,7 +711,11 @@ impl BusRenderer {
                     incoming.samples.clear();
                 }
             }
-            track.buffer.mix_into(out, self.limits);
+            if track.feed.satellite {
+                track.buffer.mix_into(&mut self.satellite_mix, self.limits);
+            } else {
+                track.buffer.mix_into(out, self.limits);
+            }
         }
         // Cues are mixed on either side of the deafen ramp: most go silent with the call,
         // your own mute toggle is still heard. A busy cue list waits for the next block.
@@ -631,13 +726,19 @@ impl BusRenderer {
         self.master_gain = apply_master_gain(
             out,
             self.master_gain,
-            if self.bus.muted.load(Ordering::Relaxed) {
-                0.0
-            } else {
-                1.0
-            },
+            self.bus.voice_target(),
             self.sample_rate,
         );
+        // Satellites have their own deafen ramp: they stay up when the listener keeps them.
+        self.satellite_gain = apply_master_gain(
+            &mut self.satellite_mix,
+            self.satellite_gain,
+            self.bus.satellite_target(),
+            self.sample_rate,
+        );
+        for (sample, satellite) in out.iter_mut().zip(&self.satellite_mix) {
+            *sample += *satellite;
+        }
         if let Some(cues) = cues.as_mut() {
             cues.mix_into(out, true);
         }
@@ -651,8 +752,14 @@ impl BusRenderer {
         }
         self.limiter_gain = limit_bus(out, self.limiter_gain, self.sample_rate);
         // The canceller must see exactly what reached the speaker, post mute and limiter.
-        self.reference.push_stereo(out, self.sample_rate);
+        self.push_reference(out);
     }
+}
+
+/// Space the render backlog reserves: 100 ms of stereo, far more than a capture thread
+/// holds the ring for.
+fn reference_backlog_cap(sample_rate: u32) -> usize {
+    (sample_rate as usize / 10).max(1) * BUS_CHANNELS
 }
 
 /// Glides the output volume to its target in a straight line over [`VOLUME_RAMP_MS`].
@@ -814,6 +921,10 @@ impl OutputMixer {
     /// opened (or why it could not) through session health, and keeps retrying, so a
     /// missing or busy speaker never blocks joining or publishing.
     pub(crate) fn start(self: &Arc<Self>, app: &AppHandle, shared: &SharedAudioEngineState) {
+        // Never play over another app that holds audio focus (e.g. a phone call).
+        if !crate::media_eligibility::audio_allowed(app) {
+            return;
+        }
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -909,6 +1020,13 @@ impl OutputMixer {
         self.bus.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// While deafened, keep playing others' satellites (shared system and app audio).
+    pub fn set_keep_satellites_when_muted(&self, keep: bool) {
+        self.bus
+            .keep_satellites_when_muted
+            .store(keep, Ordering::Relaxed);
+    }
+
     pub fn is_muted(&self) -> bool {
         self.bus.muted.load(Ordering::Relaxed)
     }
@@ -1000,8 +1118,9 @@ impl OutputMixer {
         }
     }
 
-    pub(crate) fn ensure_track(&self, key: &str) {
-        self.bus.ensure_track(key);
+    /// Register a track. `satellite` marks shared system or app audio rather than a voice.
+    pub(crate) fn ensure_track(&self, key: &str, satellite: bool) {
+        self.bus.ensure_track(key, satellite);
     }
 
     /// Queue audio for a track registered with [`Self::ensure_track`]; others take nothing.
@@ -1035,6 +1154,7 @@ struct OpenedOutput {
     error: Arc<Mutex<Option<String>>>,
     device_name: String,
     sample_rate: u32,
+    channels: u16,
 }
 
 /// Why the supervising loop handed control back to the worker.
@@ -1163,7 +1283,7 @@ impl OutputWorker {
                         default_output_name().is_some_and(|current| current != opened.device_name)
                     }
                 };
-                if should_reopen {
+                if should_reopen || output_format_changed(opened, preferred, fallback) {
                     return SuperviseOutcome::Reopen;
                 }
             }
@@ -1263,7 +1383,26 @@ fn open_output_stream(
         error: stream_error,
         device_name,
         sample_rate,
+        channels: supported.channels(),
     })
+}
+
+/// True when the open device now has another rate or channel count. macOS only: a Bluetooth
+/// headset entering or leaving call mode there keeps the stream running, converted to the
+/// format it was opened in, so Raven would stay at call quality (or fold stereo into mono)
+/// for the rest of the call. On Windows the same change fails the stream, which reopens it.
+fn output_format_changed(opened: &OpenedOutput, preferred: Option<&str>, fallback: bool) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let target = if fallback { None } else { preferred };
+    resolve_output_device(target)
+        .ok()
+        .filter(|(device, _)| device.name().ok().as_deref() == Some(opened.device_name.as_str()))
+        .and_then(|(device, _)| device.default_output_config().ok())
+        .is_some_and(|config| {
+            (config.sample_rate().0, config.channels()) != (opened.sample_rate, opened.channels)
+        })
 }
 
 /// Build an output stream in the device's native channel count and sample format, fed by
@@ -1565,6 +1704,44 @@ fn play_on_stream(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_busy_echo_reference_gets_the_block_with_the_next_one_in_order() {
+        let reference = Arc::new(RenderReference::default());
+        let mut renderer =
+            BusRenderer::new(Arc::new(MixBus::default()), Arc::clone(&reference), 48_000);
+        let first = vec![0.25_f32; 480 * BUS_CHANNELS];
+        let second = vec![0.5_f32; 480 * BUS_CHANNELS];
+        {
+            // A capture thread reading the ring: the callback must not wait for it.
+            let _reader = reference.ring.lock().unwrap();
+            renderer.push_reference(&first);
+        }
+        assert_eq!(renderer.reference_backlog.len(), first.len());
+        renderer.push_reference(&second);
+        assert!(renderer.reference_backlog.is_empty());
+
+        let ring = reference.ring.lock().unwrap();
+        assert_eq!(ring.written, 960);
+        let samples: Vec<f32> = ring.samples.iter().copied().collect();
+        assert_eq!(samples[..first.len()], first[..]);
+        assert_eq!(samples[first.len()..], second[..]);
+    }
+
+    #[test]
+    fn a_stuck_echo_reference_keeps_only_the_newest_audio_it_has_room_for() {
+        let reference = Arc::new(RenderReference::default());
+        let mut renderer =
+            BusRenderer::new(Arc::new(MixBus::default()), Arc::clone(&reference), 48_000);
+        let cap = renderer.reference_backlog.capacity();
+        let _reader = reference.ring.lock().unwrap();
+        for _ in 0..40 {
+            renderer.push_reference(&vec![0.1_f32; 480 * BUS_CHANNELS]);
+        }
+        assert!(renderer.reference_backlog.len() <= cap);
+        assert_eq!(renderer.reference_backlog.capacity(), cap);
+        assert_eq!(renderer.reference_backlog.len() % BUS_CHANNELS, 0);
+    }
+
     fn limits() -> PlayoutLimits {
         PlayoutLimits::for_rate(48_000)
     }
@@ -1794,7 +1971,7 @@ mod tests {
     #[test]
     fn a_removed_track_is_not_brought_back_by_a_late_push() {
         let bus = MixBus::default();
-        bus.ensure_track("track");
+        bus.ensure_track("track", false);
         bus.remove_track("track");
         bus.push("track", &[0.5; 960]);
         assert!(bus.tracks.lock().unwrap().is_empty());
@@ -2000,7 +2177,7 @@ mod tests {
         let mut played = Vec::new();
         for _ in 0..blocks {
             let feed = vec![amplitude; 480 * BUS_CHANNELS];
-            renderer.bus.ensure_track("track");
+            renderer.bus.ensure_track("track", false);
             renderer.bus.push("track", &feed);
             let mut out = vec![0.0; 480 * BUS_CHANNELS];
             renderer.render(&mut out);
@@ -2015,6 +2192,73 @@ mod tests {
             Arc::new(RenderReference::default()),
             48_000,
         )
+    }
+
+    /// Render a voice and a satellite, each steady at `amplitude`, and return each one's
+    /// played audio: the voice alone, then the satellite alone.
+    fn render_voice_and_satellite(renderer: &mut BusRenderer, blocks: usize) -> Vec<f32> {
+        let mut played = Vec::new();
+        for _ in 0..blocks {
+            renderer.bus.ensure_track("voice", false);
+            renderer.bus.ensure_track("satellite", true);
+            renderer.bus.push("voice", &vec![0.1; 480 * BUS_CHANNELS]);
+            renderer
+                .bus
+                .push("satellite", &vec![0.2; 480 * BUS_CHANNELS]);
+            let mut out = vec![0.0; 480 * BUS_CHANNELS];
+            renderer.render(&mut out);
+            played.extend(out);
+        }
+        played
+    }
+
+    /// The largest step between two neighbouring frames of the left channel.
+    fn largest_step(samples: &[f32]) -> f32 {
+        samples
+            .chunks(BUS_CHANNELS)
+            .zip(samples.chunks(BUS_CHANNELS).skip(1))
+            .fold(0.0_f32, |step, (a, b)| step.max((a[0] - b[0]).abs()))
+    }
+
+    #[test]
+    fn deafen_can_keep_satellites_while_voices_go_silent() {
+        let mut renderer = track_renderer();
+        renderer
+            .bus
+            .keep_satellites_when_muted
+            .store(true, Ordering::Relaxed);
+        let warm = render_voice_and_satellite(&mut renderer, 20);
+        let before = *warm.last().unwrap();
+        assert!(
+            (before - 0.3).abs() < 1e-3,
+            "voice and satellite both play ({before})"
+        );
+        renderer.bus.muted.store(true, Ordering::Relaxed);
+        let deafened = render_voice_and_satellite(&mut renderer, 20);
+        let after = *deafened.last().unwrap();
+        assert!(
+            (after - 0.2).abs() < 1e-3,
+            "only the satellite plays ({after})"
+        );
+        assert!(largest_step(&deafened) < 0.01, "the voice ramps out");
+    }
+
+    #[test]
+    fn deafen_silences_satellites_unless_kept() {
+        let mut renderer = track_renderer();
+        render_voice_and_satellite(&mut renderer, 20);
+        renderer.bus.muted.store(true, Ordering::Relaxed);
+        let deafened = render_voice_and_satellite(&mut renderer, 20);
+        assert_eq!(
+            *deafened.last().unwrap(),
+            0.0,
+            "voice and satellite both silent"
+        );
+        assert!(largest_step(&deafened) < 0.01, "both ramp out");
+        renderer.bus.muted.store(false, Ordering::Relaxed);
+        let back = render_voice_and_satellite(&mut renderer, 20);
+        assert!((back.last().unwrap() - 0.3).abs() < 1e-3);
+        assert!(largest_step(&back) < 0.01, "both ramp back in");
     }
 
     fn set_bus_volume(renderer: &BusRenderer, volume_db: f32) {

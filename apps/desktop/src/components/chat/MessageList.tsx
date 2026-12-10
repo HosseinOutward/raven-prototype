@@ -4,13 +4,23 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { isLibraryMessage, type ReactionLimits } from "@/lib/chat/attachments";
 import type { ChatStore } from "@/lib/chat/store";
 import { typingLine } from "@/lib/chat/text";
+import { useGlideToEnd } from "./useGlideToEnd";
 import { unreadLabel } from "@/lib/chat/reducer";
 import { buildRows, type ChatRow as Row } from "@/lib/chat/rows";
 import { canSelect, type MessageSelection } from "@/lib/chat/selection";
-import type { ChatAttachment, ChatMessage, ConversationState, PendingMessage } from "@/lib/chat/types";
+import { lastVisibleIndex, renderedRowBoxes } from "@/lib/chat/visibility";
+import type { ChatAttachment, ChatMessage, ConversationState, PendingMessage, ChatPollPrivacy } from "@/lib/chat/types";
 import { MessageRow, PendingRow, type DeliveryStatus } from "./MessageRow";
 import type { MentionContext } from "./MessageText";
 import { SeenBy } from "./SeenBy";
+
+interface RowHandlers {
+  onReact: (emoji: string) => Promise<void>;
+  onRemoveLinkPreview?: () => Promise<void>;
+  onVote: (options: number[]) => Promise<void>;
+  onClosePoll?: () => Promise<void>;
+  onPollPrivacy?: (privacy: ChatPollPrivacy) => Promise<void>;
+}
 
 /** Virtuoso counts rows from here, leaving room to add older ones in front. */
 const FIRST_INDEX = 1_000_000;
@@ -85,6 +95,9 @@ function ListFooter({ context }: { context?: ListContext }) {
 
 const LIST_PARTS = { Header: ListHeader, Footer: ListFooter };
 
+/** Keys that move a scrolled list towards its start. */
+const KEYS_UP = new Set(["ArrowUp", "PageUp", "Home"]);
+
 export interface MessageListHandle {
   scrollToLatest: () => void;
   /** Brings a message into view and marks it for a moment, loading that part if needed. */
@@ -135,7 +148,12 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
   const virtuoso = useRef<VirtuosoHandle>(null);
   const [atBottom, setAtBottom] = useState(true);
   const [highlighted, setHighlighted] = useState<string | null>(null);
-  const visibleEnd = useRef(-1);
+  // The list's scrolling element: what is on screen is read from it, not from the range
+  // Virtuoso renders, which reaches 600 px beyond the viewport.
+  const [scroller, setScroller] = useState<HTMLElement | null>(null);
+  const scrollerRef = useCallback((element: HTMLElement | Window | null) => {
+    setScroller(element instanceof HTMLElement ? element : null);
+  }, []);
   // Where "New messages" goes is decided once, when the conversation is opened: before
   // what was unread then. Messages that arrive while reading do not get a divider.
   const [dividerAfterSeq] = useState<number | null>(() => (summary.unreadCount > 0 ? summary.readSeq : null));
@@ -176,18 +194,79 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
     store.setAtBottom(id, atBottom && !conversation.hasMoreAfter);
   }, [store, id, atBottom, conversation.hasMoreAfter]);
 
+  // Whether the view keeps up with the end of the conversation. It is set on reaching the
+  // bottom and cleared only by the person scrolling up or jumping elsewhere, not by the list
+  // growing: while the view glides down to one message, the next may already have arrived,
+  // and that one has to be followed too.
+  const following = useRef(false);
+  // The view follows on a spring of its own rather than the browser's smooth scroll, which
+  // starts abruptly, lasts about 100 ms and restarts with every message in a burst.
+  const { glide, stop: stopGlide } = useGlideToEnd(scroller);
+  const onAtBottomChange = useCallback((value: boolean) => {
+    setAtBottom(value);
+    if (value) following.current = true;
+  }, []);
+  useEffect(() => {
+    if (!scroller) return;
+    const stop = () => {
+      following.current = false;
+      stopGlide();
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) stop();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (KEYS_UP.has(event.key)) stop();
+    };
+    // A press on the scroller itself, not on a message in it, is a press on its scrollbar.
+    const onPointer = (event: PointerEvent) => {
+      if (event.target === scroller) stop();
+    };
+    scroller.addEventListener("wheel", onWheel, { passive: true });
+    scroller.addEventListener("keydown", onKey);
+    scroller.addEventListener("pointerdown", onPointer);
+    return () => {
+      scroller.removeEventListener("wheel", onWheel);
+      scroller.removeEventListener("keydown", onKey);
+      scroller.removeEventListener("pointerdown", onPointer);
+    };
+  }, [scroller, stopGlide]);
+
   // What is on screen has been seen, provided the person can see the window.
   const markVisibleRead = useCallback(() => {
-    if (!windowActive) return;
-    for (let index = Math.min(visibleEnd.current, rows.length - 1); index >= 0; index -= 1) {
+    if (!windowActive || !scroller) return;
+    const viewport = scroller.getBoundingClientRect();
+    const lastSeen = lastVisibleIndex(renderedRowBoxes(scroller), viewport.top, viewport.bottom);
+    for (let index = Math.min(lastSeen, rows.length - 1); index >= 0; index -= 1) {
       const row = rows[index];
       if (row?.kind !== "message") continue;
       if (row.message.seq > summary.readSeq) store.markRead(id, row.message.seq);
       return;
     }
-  }, [windowActive, rows, summary.readSeq, store, id]);
+  }, [windowActive, scroller, rows, summary.readSeq, store, id]);
 
   useEffect(markVisibleRead, [markVisibleRead]);
+
+  // Scrolling within the rows already rendered changes what is seen without changing the
+  // rendered range, so look again once per frame while scrolling.
+  const markVisibleReadRef = useRef(markVisibleRead);
+  markVisibleReadRef.current = markVisibleRead;
+  useEffect(() => {
+    if (!scroller) return;
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        markVisibleReadRef.current();
+      });
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [scroller]);
 
   const scrollToLatest = useCallback(() => {
     if (conversation.hasMoreAfter) {
@@ -200,6 +279,9 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
 
   const openReply = useCallback(
     (seq: number) => {
+      // The person went to read something further back; new messages must not pull them away.
+      following.current = false;
+      stopGlide();
       const at = rows.findIndex((row) => row.kind === "message" && row.message.seq === seq);
       const flash = (messageId: string) => {
         setHighlighted(messageId);
@@ -223,6 +305,32 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
 
   useImperativeHandle(ref, () => ({ scrollToLatest, goTo: openReply }), [scrollToLatest, openReply]);
 
+  // One set of handlers per message, kept while the conversation and what may be done in
+  // it stay the same, so MessageRow's memo holds when other rows change.
+  const canSend = summary.canSend;
+  const rowHandlers = useMemo(() => {
+    const cache = new Map<string, RowHandlers>();
+    return (messageId: string, mine: boolean): RowHandlers => {
+      const key = `${mine ? "1" : "0"}${messageId}`;
+      let handlers = cache.get(key);
+      if (!handlers) {
+        handlers = {
+          onReact: (emoji) => store.react(id, messageId, emoji),
+          onRemoveLinkPreview: mine && canSend ? () => store.removeLinkPreview(id, messageId) : undefined,
+          onVote: (options) => store.votePoll(id, messageId, options),
+          onClosePoll: mine && canSend ? () => store.closePoll(id, messageId) : undefined,
+          onPollPrivacy: mine && canSend ? (privacy) => store.setPollPrivacy(id, messageId, privacy) : undefined,
+        };
+        cache.set(key, handlers);
+      }
+      return handlers;
+    };
+  }, [store, id, canSend]);
+  const toggleSelected = useCallback(
+    (toggled: ChatMessage, shift: boolean) => onToggleSelected?.(toggled, shift, selectable),
+    [onToggleSelected, selectable],
+  );
+
   const retry = useCallback((item: PendingMessage) => store.retry(id, item.clientMessageId), [store, id]);
   const discard = useCallback((item: PendingMessage) => store.discard(id, item.clientMessageId), [store, id]);
 
@@ -231,6 +339,16 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
   const loadingOlder = conversation.loading === "older";
   const atStart = !conversation.hasMoreBefore;
   const context = useMemo<ListContext>(() => ({ loadingOlder, atStart, intro, typing }), [loadingOlder, atStart, intro, typing]);
+
+  // When someone starts typing and the view is following, glide down so the whole line is
+  // in view. Its space is always kept, so this moves at most the last few pixels.
+  const someoneTyping = typing !== "";
+  const atEnd = !conversation.hasMoreAfter;
+  useEffect(() => {
+    if (!someoneTyping || !atEnd || !scroller || !following.current) return;
+    const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    if (gap > 1) glide();
+  }, [someoneTyping, atEnd, scroller, glide]);
 
   if (!conversation.loaded) {
     return (
@@ -245,6 +363,7 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
       <Virtuoso<Row, ListContext>
         key={epoch}
         ref={virtuoso}
+        scrollerRef={scrollerRef}
         className="h-full"
         data={rows}
         context={context}
@@ -256,9 +375,14 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
         // New messages pull the view down only at the real end of the conversation. At
         // the end of a window further back, the next page would otherwise drag the view
         // to its own end, which fetches the page after that, and so on to the newest.
-        followOutput={(isAtBottom) => (isAtBottom && !conversation.hasMoreAfter ? "auto" : false)}
+        followOutput={(isAtBottom) => {
+          // The new row is laid out in the next frame; the glide starts there and reads the
+          // end afresh on every frame.
+          if ((isAtBottom || following.current) && !conversation.hasMoreAfter) requestAnimationFrame(glide);
+          return false;
+        }}
         atBottomThreshold={48}
-        atBottomStateChange={setAtBottom}
+        atBottomStateChange={onAtBottomChange}
         increaseViewportBy={{ top: 600, bottom: 600 }}
         defaultItemHeight={USUAL_ROW_HEIGHT}
         // Row heights are applied in the frame they are measured. A frame later, a row
@@ -270,7 +394,6 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
           if (conversation.hasMoreAfter) void store.loadNewer(id);
         }}
         rangeChanged={({ startIndex, endIndex }) => {
-          visibleEnd.current = endIndex - firstItemIndex;
           markVisibleRead();
           // Ask for the next page while there is still some way to go, so that scrolling
           // steadily does not run into the edge of what is loaded and have to wait there.
@@ -281,7 +404,7 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
           if (row.kind === "pending") {
             return (
               <div className="mx-auto w-full max-w-3xl px-6">
-                <PendingRow pending={row.pending} onRetry={retry} onDiscard={discard} />
+                <PendingRow pending={row.pending} mentions={mentions} onRetry={retry} onDiscard={discard} />
               </div>
             );
           }
@@ -291,6 +414,7 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
             ? message.seq <= (summary.kind === "dm" ? (summary.peerReadSeq ?? 0) : (conversation.seen?.readSeq ?? 0)) ? "read" : "sent"
             : undefined;
           // A copy stays as it was saved; your own notes in Saved messages have no time limit.
+          const handlers = rowHandlers(message.id, mine);
           const editable = mine && summary.canSend && !message.origin && !message.poll && !isLibraryMessage(message) && (inSaved || Date.now() - Date.parse(message.createdAt) < EDIT_WINDOW_MS);
           return (
             <div className="mx-auto w-full max-w-3xl px-6">
@@ -305,10 +429,11 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
                 parent={message.replyTo ? byId.get(message.replyTo.id) : undefined}
                 reactionLimits={reactionLimits}
                 nameOf={nameOf}
-                onReact={(emoji) => store.react(id, message.id, emoji)}
-                onRemoveLinkPreview={mine && summary.canSend ? () => store.removeLinkPreview(id, message.id) : undefined}
-                onVote={(options) => store.votePoll(id, message.id, options)}
-                onClosePoll={mine && summary.canSend ? () => store.closePoll(id, message.id) : undefined}
+                onReact={handlers.onReact}
+                onRemoveLinkPreview={handlers.onRemoveLinkPreview}
+                onVote={handlers.onVote}
+                onClosePoll={handlers.onClosePoll}
+                onPollPrivacy={handlers.onPollPrivacy}
                 canReply={summary.canSend}
                 canEdit={editable}
                 canDeleteForEveryone={mine || summary.canManage}
@@ -329,7 +454,7 @@ export const MessageList = forwardRef<MessageListHandle, MessageListProps>(funct
                 onSelect={onStartSelecting}
                 selecting={Boolean(selection)}
                 selected={selection?.ids.has(message.id)}
-                onToggleSelected={(toggled, shift) => onToggleSelected?.(toggled, shift, selectable)}
+                onToggleSelected={toggleSelected}
                 inSaved={inSaved}
                 mentions={mentions}
               />

@@ -1,5 +1,5 @@
-import { memo, useState, type ReactNode } from "react";
-import { AlertCircle, Bookmark, CalendarClock, Check, CheckCheck, CheckCircle2, CircleStop, Clock, ChevronDown, Copy, CornerUpLeft, Download, EyeOff, Forward, MoreHorizontal, Pencil, SmilePlus, Trash2, Users } from "lucide-react";
+import { memo, useRef, useState, type ReactNode } from "react";
+import { AlertCircle, Bookmark, CalendarClock, Check, CheckCheck, CheckCircle2, CircleStop, Clock, Shield, ChevronDown, Copy, CornerUpLeft, Download, EyeOff, Forward, MoreHorizontal, Pencil, SmilePlus, Trash2, Users } from "lucide-react";
 import { Avatar } from "@/components/ui/avatar";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -19,8 +19,9 @@ import { repeatText } from "@/lib/events";
 import { boardTime } from "@/lib/notes";
 import { Button } from "@/components/ui/button";
 import { clockTime, fullTime, listTime } from "@/lib/chat/time";
-import type { ChatAttachment, ChatMessage, ChatOrigin, ChatReplyRef, ChatSystemPayload, PendingMessage } from "@/lib/chat/types";
+import type { ChatAttachment, ChatMessage, ChatOrigin, ChatPollPrivacy, ChatReplyRef, ChatSystemPayload, PendingMessage } from "@/lib/chat/types";
 import { NestGlyph } from "@/shells/ravenv1/atoms";
+import { returnFocusToKeyboardOnly } from "@/lib/focusHandoff";
 import { cn } from "@/lib/utils";
 import { MessageAttachments, PendingAttachments } from "./Attachments";
 import { LibraryMedia } from "@/components/library/LibraryMedia";
@@ -28,10 +29,11 @@ import { libraryBox } from "@/lib/library/types";
 import { RavenAvatar, SystemBadge } from "./ConversationRow";
 import { LinkPreviewCard } from "./LinkPreview";
 import { PollCard } from "./Poll";
+import { PollPrivacyDialog } from "./PollDialog";
 import { EmojiPicker } from "./EmojiPicker";
 import { Reactions } from "./Reactions";
 import { MessageText, type MentionContext } from "./MessageText";
-import { mentionsUser } from "@/lib/chat/mentions";
+import { mentionsAsText, mentionsUser, type MentionResolver } from "@/lib/chat/mentions";
 import { useSwipeToReply } from "./useSwipeToReply";
 
 /** What stands above a message without being part of it. */
@@ -55,12 +57,14 @@ function Decorations({ dayHeading, newDivider }: { dayHeading?: string; newDivid
 }
 
 /** The quoted line above a reply. Clicking it goes to the original when there is one to go to. */
-function ReplyQuote({ reply, onOpen }: { reply: ChatReplyRef; onOpen?: () => void }) {
-  const text = reply.unavailable ? "Original message isn’t available" : reply.deleted ? "Message deleted" : messageExcerpt(reply.excerpt, reply.attachments);
+function ReplyQuote({ reply, resolve, onOpen }: { reply: ChatReplyRef; /** Names the people and nests the original mentions. */ resolve?: MentionResolver; onOpen?: () => void }) {
+  const text = reply.unavailable ? "Original message isn’t available" : reply.deleted ? "Message deleted" : mentionsAsText(messageExcerpt(reply.excerpt, reply.attachments), resolve);
   const content = (
     <>
       {reply.senderName && !reply.unavailable ? <span className="block truncate text-caption font-medium"><bdi>{reply.senderName}</bdi></span> : null}
-      <span dir="auto" className={cn("block truncate text-caption", reply.unavailable || reply.deleted ? "italic text-subtle" : "text-muted-foreground")}>{text}</span>
+      {/* The excerpt reads in its own direction but lines up with the name and the bar, not
+          with the far edge: match-parent aligns to the start of the quote, not of the text. */}
+      <span dir="auto" className={cn("block truncate text-caption [text-align:match-parent]", reply.unavailable || reply.deleted ? "italic text-subtle" : "text-muted-foreground")}>{text}</span>
     </>
   );
   const className = "mb-1 block w-full min-w-0 border-s-2 border-subtle ps-2 text-start";
@@ -147,6 +151,8 @@ export interface MessageRowProps {
   onVote?: (options: number[]) => Promise<void>;
   /** Ends this message's poll. Set on your own polls. */
   onClosePoll?: () => Promise<void>;
+  /** Changes what leaves the chat from this message's poll. Set on your own polls. */
+  onPollPrivacy?: (privacy: ChatPollPrivacy) => Promise<void>;
   onRemoveForMe: (message: ChatMessage) => void;
   onDeleteForEveryone: (message: ChatMessage) => void;
   onOpenReply: (seq: number) => void;
@@ -273,8 +279,12 @@ function EventInvitation({ system, onOpenSpace }: { system: ChatSystemPayload; o
 export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const { message, mine, showSender, continuation, status, parent } = props;
   const [menuOpen, setMenuOpen] = useState(false);
+  // Reply and Edit move to the composer. An open menu keeps focus to itself and hands it to
+  // its trigger as it closes, so they wait until it has closed.
+  const writeAfterMenu = useRef<(() => void) | null>(null);
   const [reactionOpen, setReactionOpen] = useState(false);
   const [fullPicker, setFullPicker] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
   // Swipe left to reply, wherever the Reply button would show.
   const swipe = useSwipeToReply({
     disabled: !props.canReply || message.kind === "system" || Boolean(message.deletedAt) || Boolean(props.selecting),
@@ -371,7 +381,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <Tooltip label="React"><PopoverTrigger asChild>
           <button type="button" aria-label="React" className="flex h-7 w-7 items-center justify-center rounded-control text-subtle transition-colors hover:bg-secondary hover:text-foreground"><SmilePlus className="h-4 w-4" /></button>
         </PopoverTrigger></Tooltip>
-        <PopoverContent side="top" align={mine ? "end" : "start"} className={fullPicker ? "w-auto p-0" : "w-auto rounded-full p-1"}>
+        <PopoverContent side="top" align={mine ? "end" : "start"} className={fullPicker ? "w-auto p-0" : "w-auto rounded-full p-1"} onCloseAutoFocus={returnFocusToKeyboardOnly}>
           {fullPicker ? <EmojiPicker autoFocus onPick={react} /> : <div className="flex items-center gap-0.5" onKeyDown={(event) => {
             if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
             event.preventDefault();
@@ -401,7 +411,13 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             <MoreHorizontal className="h-4 w-4" />
           </button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align={mine ? "end" : "start"}>
+        <DropdownMenuContent align={mine ? "end" : "start"} onCloseAutoFocus={(event) => {
+          const write = writeAfterMenu.current;
+          if (!write) return returnFocusToKeyboardOnly(event);
+          writeAfterMenu.current = null;
+          event.preventDefault();
+          write();
+        }}>
           {canReact ? <>
             <div className="flex gap-0.5" onKeyDown={(event) => {
               if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -416,12 +432,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             <DropdownMenuSeparator />
           </> : null}
           {props.canReply && !deleted ? (
-            <DropdownMenuItem onSelect={() => props.onReply(message)}>
+            <DropdownMenuItem onSelect={() => { writeAfterMenu.current = () => props.onReply(message); }}>
               <CornerUpLeft className="text-muted-foreground" />
               Reply
             </DropdownMenuItem>
           ) : null}
-          {props.onForward && !deleted ? (
+          {props.onForward && !deleted && message.poll?.forwardable !== false ? (
             <DropdownMenuItem onSelect={() => props.onForward!(message)}>
               <Forward className="text-muted-foreground" />
               Forward
@@ -457,14 +473,20 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               Copy text
             </DropdownMenuItem>
           ) : null}
-          {poll && !poll.closedAt && props.onClosePoll ? (
+          {poll && !poll.mirror && poll.copyResults !== undefined && props.onPollPrivacy ? (
+            <DropdownMenuItem onSelect={() => setPrivacyOpen(true)}>
+              <Shield className="text-muted-foreground" />
+              Poll privacy…
+            </DropdownMenuItem>
+          ) : null}
+          {poll && !poll.closedAt && !poll.mirror && props.onClosePoll ? (
             <DropdownMenuItem onSelect={closePoll}>
               <CircleStop className="text-muted-foreground" />
               {poll.quiz ? "End quiz" : "End poll"}
             </DropdownMenuItem>
           ) : null}
           {props.canEdit && !deleted ? (
-            <DropdownMenuItem onSelect={() => props.onEdit(message)}>
+            <DropdownMenuItem onSelect={() => { writeAfterMenu.current = () => props.onEdit(message); }}>
               <Pencil className="text-muted-foreground" />
               Edit
             </DropdownMenuItem>
@@ -554,7 +576,10 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           <div
             className={cn(
               "min-w-0 max-w-[min(100%,34rem)] rounded-card px-3 py-1.5 transition-colors",
-              mine ? "bg-accent" : "bg-secondary",
+              mine ? "bg-bubble-mine" : "bg-bubble-theirs",
+              // A link card needs the width of a single picture (400px) inside the padding; the
+              // percentage keeps a narrow window from pushing it past the edge.
+              !deleted && message.linkPreview && "min-w-[min(100%,424px)]",
               // A message that mentions you catches a thin edge of light on its side.
               !mine && !deleted && mentionsUser(message.body, props.me) && "shadow-[inset_2px_0_0_0_hsl(var(--live))]",
               props.highlighted && "outline outline-2 outline-ring",
@@ -562,7 +587,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           >
             {showSender && !mine ? <div className="truncate text-caption font-medium text-muted-foreground"><PersonLink message={message} onOpenPerson={props.onOpenPerson} className="max-w-full truncate hover:underline"><bdi>{message.senderName}</bdi></PersonLink></div> : null}
             {origin ? <ForwardedFrom origin={origin} onOpenPerson={props.onOpenPerson} onOpenSource={props.onOpenSource} /> : null}
-            {reply && !deleted ? <ReplyQuote reply={reply} onOpen={reply.seq ? () => props.onOpenReply(reply.seq!) : undefined} /> : null}
+            {reply && !deleted ? <ReplyQuote reply={reply} resolve={props.mentions?.resolve} onOpen={reply.seq ? () => props.onOpenReply(reply.seq!) : undefined} /> : null}
             {attachments.length > 0 ? (
               <div className="-mx-1.5 mb-1 mt-0.5">
                 <MessageAttachments
@@ -576,7 +601,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             {deleted ? (
               <p className="text-body italic text-subtle">Message deleted</p>
             ) : poll ? (
-              <PollCard poll={poll} question={message.body} mine={mine} canVote={props.canReply && Boolean(props.onVote) && !props.selecting} nameOf={props.nameOf} onVote={props.onVote ?? (() => Promise.resolve())} />
+              <PollCard poll={poll} question={message.body} mine={mine} canVote={props.canReply && Boolean(props.onVote) && !props.selecting} nameOf={props.nameOf} onVote={props.onVote ?? (() => Promise.resolve())} source={origin?.source} onOpenSource={props.selecting ? undefined : props.onOpenSource} />
             ) : hasText ? (
               <MessageText body={message.body} mentions={props.mentions} />
             ) : null}
@@ -602,6 +627,14 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         {props.selecting ? null : actions}
       </div>
       </div>
+      {privacyOpen && poll && props.onPollPrivacy ? (
+        <PollPrivacyDialog
+          open={privacyOpen}
+          onOpenChange={setPrivacyOpen}
+          current={{ forwardable: poll.forwardable !== false, copyResults: poll.copyResults !== false, copyVoters: poll.copyVoters !== false }}
+          onSave={props.onPollPrivacy}
+        />
+      ) : null}
     </div>
   );
 });
@@ -609,10 +642,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
 /** A message that has been written but not yet acknowledged by the server. */
 export const PendingRow = memo(function PendingRow({
   pending,
+  mentions,
   onRetry,
   onDiscard,
 }: {
   pending: PendingMessage;
+  mentions?: MentionContext;
   onRetry: (pending: PendingMessage) => void;
   onDiscard: (pending: PendingMessage) => void;
 }) {
@@ -656,8 +691,8 @@ export const PendingRow = memo(function PendingRow({
           {bareEmoji ? <><MessageText body={pending.body} />{meta(false)}</> : library ? libraryView(meta(true)) : <PendingAttachments attachments={attachments} footer={meta(true)} />}
         </div>
       ) : (
-        <div className="min-w-0 max-w-[min(100%,34rem)] rounded-card bg-accent px-3 py-1.5">
-          {pending.replyTo ? <ReplyQuote reply={pending.replyTo} /> : null}
+        <div className="min-w-0 max-w-[min(100%,34rem)] rounded-card bg-bubble-mine px-3 py-1.5">
+          {pending.replyTo ? <ReplyQuote reply={pending.replyTo} resolve={mentions?.resolve} /> : null}
           {library ? <div className="-mx-1.5 mb-1 mt-0.5">{libraryView()}</div> : null}
           {attachments.length > 0 ? (
             <div className="-mx-1.5 mb-1 mt-0.5">

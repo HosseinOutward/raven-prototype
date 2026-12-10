@@ -4,7 +4,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -29,6 +29,7 @@ use crate::audio::domain::{
     NoiseSuppressionRuntime, ProcessorChainState, WebRtcAudioProcessingSettings,
 };
 use crate::audio::engine::{RenderCursor, RenderReference};
+use crate::audio::headset::{self, InputKind};
 use crate::audio::processor::{AudioBuffer, AudioProcessorPrepareConfig, ProcessorChainRuntime};
 use crate::audio::safety::{
     chain_cpu_estimate, chain_latency_samples, db_to_linear, ChannelSafetyAnalysis,
@@ -52,6 +53,9 @@ const CAPTURE_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(3),
 ];
 const CAPTURE_SUPERVISE_TICK: Duration = Duration::from_millis(100);
+/// Longest stopping a microphone waits for its thread to close the device. The thread
+/// wakes on the stop at once, so this is only reached while a device open is still running.
+const CAPTURE_STOP_WAIT: Duration = Duration::from_millis(500);
 /// A running input stream that delivers no block for this long is reopened. WASAPI can
 /// stop signalling an endpoint without ever reporting an error (cpal waits on it with no
 /// timeout), which otherwise leaves the microphone silent until the device is switched.
@@ -99,6 +103,9 @@ pub struct LiveControls {
     /// so the track is not flagged muted and nobody sees an icon. Written by
     /// `push_to_talk`'s polling thread.
     talk_gate: OnceLock<Arc<AtomicBool>>,
+    /// On microphones only: true keeps Bluetooth headsets out of call mode by capturing
+    /// another microphone (see `headset`).
+    avoid_headset_call_mode: OnceLock<Arc<AtomicBool>>,
     /// Safety-limiter ceiling in dB.
     ceiling_bits: AtomicU32,
     /// The processor chain as last edited, and a counter the capture thread compares to
@@ -232,8 +239,17 @@ impl LiveControls {
             .is_some_and(|gate| gate.load(Ordering::Relaxed))
     }
 
+    fn avoids_headset_call_mode(&self) -> bool {
+        self.avoid_headset_call_mode
+            .get()
+            .is_some_and(|avoid| avoid.load(Ordering::Relaxed))
+    }
+
     fn set_sink(&self, sink: Option<Arc<dyn ProcessedSampleSink>>) {
-        *lock_recovering(&self.sink) = sink;
+        // Swap under the lock, drop the old sink after it: the capture thread takes this
+        // lock every block, so it is held only for the swap.
+        let previous = std::mem::replace(&mut *lock_recovering(&self.sink), sink);
+        drop(previous);
     }
 
     fn push_to_sink(&self, samples: &[f32], channels: usize, sample_rate: u32) {
@@ -280,8 +296,9 @@ impl CaptureDemand {
 pub struct CaptureRuntimeManager {
     runtimes: HashMap<AudioSourceId, Box<dyn AudioSourceRuntime>>,
     live: HashMap<AudioSourceId, Arc<LiveControls>>,
-    /// Handed to every microphone's [`LiveControls`].
+    /// Both handed to every microphone's [`LiveControls`].
     talk_gate: Arc<AtomicBool>,
+    avoid_headset_call_mode: Arc<AtomicBool>,
 }
 
 /// What a [`CaptureRuntimeManager::reconcile`] pass changed. The caller merges
@@ -294,9 +311,10 @@ pub struct CaptureReconcileOutcome {
 }
 
 impl CaptureRuntimeManager {
-    pub fn with_talk_gate(talk_gate: Arc<AtomicBool>) -> Self {
+    pub fn new(talk_gate: Arc<AtomicBool>, avoid_headset_call_mode: Arc<AtomicBool>) -> Self {
         Self {
             talk_gate,
+            avoid_headset_call_mode,
             ..Self::default()
         }
     }
@@ -349,6 +367,9 @@ impl CaptureRuntimeManager {
             }));
             if source.source_type == AudioSourceType::Microphone {
                 let _ = controls.talk_gate.set(Arc::clone(&self.talk_gate));
+                let _ = controls
+                    .avoid_headset_call_mode
+                    .set(Arc::clone(&self.avoid_headset_call_mode));
             }
             controls.set_gain_linear(db_to_linear(source.channel_strip.gain_db));
             controls.set_muted(source.channel_strip.mute.muted);
@@ -509,6 +530,8 @@ struct CpalInputRuntime {
     signature: CaptureConfigSignature,
     state: AudioSourceRuntimeState,
     stop_sender: SyncSender<()>,
+    /// The capture thread, which closes the device before it ends.
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl AudioSourceRuntime for CpalInputRuntime {
@@ -516,8 +539,21 @@ impl AudioSourceRuntime for CpalInputRuntime {
         self.source_id
     }
 
+    /// Ask the capture thread to stop and wait, briefly, for it to close the device, so a
+    /// restart does not find it still held (an exclusive ALSA device then reports busy).
+    /// A thread stuck in a slow device open is left to finish on its own.
     fn stop(&mut self) {
         let _ = self.stop_sender.try_send(());
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + CAPTURE_STOP_WAIT;
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
+        }
     }
 
     fn runtime_state(&self) -> AudioSourceRuntimeState {
@@ -594,6 +630,8 @@ pub fn list_input_devices() -> Vec<AudioInputDevice> {
     let default_name = host
         .default_input_device()
         .and_then(|device| device.name().ok());
+    let kinds = headset::inputs();
+    let stand_in = headset::stand_in(&kinds);
     let mut devices = Vec::new();
     if let Ok(input_devices) = host.input_devices() {
         for device in input_devices {
@@ -611,6 +649,10 @@ pub fn list_input_devices() -> Vec<AudioInputDevice> {
                     .as_ref()
                     .map(|config| sample_format(config.sample_format()))
                     .unwrap_or_default(),
+                bluetooth: kinds
+                    .iter()
+                    .any(|input| input.name == name && input.kind == InputKind::Bluetooth),
+                headset_stand_in: stand_in == Some(name.as_str()),
             });
         }
     }
@@ -734,7 +776,7 @@ fn start_microphone_capture(
     let source = request.source.clone();
     let controls = Arc::clone(&request.controls);
     let render_reference = Arc::clone(&request.render_reference);
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("raven-mic-capture".into())
         .spawn(move || {
             run_microphone_capture(
@@ -761,6 +803,7 @@ fn start_microphone_capture(
         signature,
         state,
         stop_sender,
+        thread: Some(thread),
     }))
 }
 
@@ -770,6 +813,8 @@ struct OpenedMicrophone {
     state: AudioSourceRuntimeState,
     device_name: String,
     fallback: bool,
+    /// Whether it was opened to keep headsets out of call mode.
+    avoiding_call_mode: bool,
     watch: Arc<StreamWatch>,
 }
 
@@ -867,7 +912,7 @@ fn run_microphone_capture(
                     }
                 }
                 let opened_at = Instant::now();
-                let outcome = supervise_microphone(&source, &opened, &stop);
+                let outcome = supervise_microphone(&source, &opened, &controls, &stop);
                 let _ = opened.stream.pause();
                 drop(opened);
                 match outcome {
@@ -914,6 +959,7 @@ fn stop_requested_within(stop: &Receiver<()>, duration: Duration) -> bool {
 fn supervise_microphone(
     source: &AudioSourceState,
     opened: &OpenedMicrophone,
+    controls: &LiveControls,
     stop: &Receiver<()>,
 ) -> CaptureSupervision {
     let mut last_probe = Instant::now();
@@ -921,6 +967,9 @@ fn supervise_microphone(
     loop {
         if stop_requested_within(stop, CAPTURE_SUPERVISE_TICK) {
             return CaptureSupervision::Stop;
+        }
+        if controls.avoids_headset_call_mode() != opened.avoiding_call_mode {
+            return CaptureSupervision::Reopen;
         }
         if opened.watch.has_failed() {
             return CaptureSupervision::Recover(opened.watch.reason());
@@ -940,17 +989,33 @@ fn supervise_microphone(
         let should_restart = match source.capture_device_id.as_deref() {
             // Standing in for a missing device: switch back once it is listed again.
             Some(preferred) if opened.fallback => find_input_device(&host, preferred).is_some(),
-            Some(_) => false,
+            // Its own device, unless a headset's stand-in came or went.
+            Some(preferred) => {
+                opened.avoiding_call_mode
+                    && stand_in_or(preferred.to_string()) != opened.device_name
+            }
             // Following the system default: move with it.
             None => host
                 .default_input_device()
                 .and_then(|device| device.name().ok())
+                .map(|current| {
+                    if opened.avoiding_call_mode {
+                        stand_in_or(current)
+                    } else {
+                        current
+                    }
+                })
                 .is_some_and(|current| current != opened.device_name),
         };
         if should_restart {
             return CaptureSupervision::Reopen;
         }
     }
+}
+
+/// The microphone to capture instead of `wanted` while headsets stay out of call mode.
+fn stand_in_or(wanted: String) -> String {
+    headset::stand_in_for(&wanted).unwrap_or(wanted)
 }
 
 fn find_input_device(host: &cpal::Host, device_id: &str) -> Option<cpal::Device> {
@@ -961,8 +1026,26 @@ fn find_input_device(host: &cpal::Host, device_id: &str) -> Option<cpal::Device>
 
 /// Pick the capture device for a source: its chosen device when present, otherwise the
 /// system default (flagged as a fallback so the UI can say so and the supervisor can
-/// switch back later).
+/// switch back later). With `avoid_call_mode`, another microphone replaces a Bluetooth
+/// headset's; that is the user's choice too, so it is not a fallback.
 fn select_input_device(
+    host: &cpal::Host,
+    capture_device_id: Option<&str>,
+    avoid_call_mode: bool,
+) -> Result<(cpal::Device, bool), CaptureError> {
+    let (device, fallback) = select_wanted_input_device(host, capture_device_id)?;
+    if !avoid_call_mode {
+        return Ok((device, fallback));
+    }
+    let stand_in = device
+        .name()
+        .ok()
+        .and_then(|name| headset::stand_in_for(&name))
+        .and_then(|name| find_input_device(host, &name));
+    Ok((stand_in.unwrap_or(device), fallback))
+}
+
+fn select_wanted_input_device(
     host: &cpal::Host,
     capture_device_id: Option<&str>,
 ) -> Result<(cpal::Device, bool), CaptureError> {
@@ -994,10 +1077,13 @@ fn open_microphone_stream(
     events: &SyncSender<CaptureEvent>,
 ) -> Result<OpenedMicrophone, CaptureError> {
     let host = cpal::default_host();
-    let (device, fallback) = select_input_device(&host, source.capture_device_id.as_deref())?;
+    let avoid_call_mode = controls.avoids_headset_call_mode();
+    let (device, fallback) =
+        select_input_device(&host, source.capture_device_id.as_deref(), avoid_call_mode)?;
     match open_input_device(
         &device,
         fallback,
+        avoid_call_mode,
         source,
         controls,
         render_reference,
@@ -1007,14 +1093,22 @@ fn open_microphone_stream(
         // The chosen device is listed but would not open (busy, driver error): use the
         // default rather than leaving the user without a microphone.
         Err(error) if !fallback && source.capture_device_id.is_some() => {
-            let Some(default) = host.default_input_device() else {
+            let Ok((default, _)) = select_input_device(&host, None, avoid_call_mode) else {
                 return Err(error);
             };
             if default.name().ok() == device.name().ok() {
                 return Err(error);
             }
-            open_input_device(&default, true, source, controls, render_reference, events)
-                .map_err(|_| error)
+            open_input_device(
+                &default,
+                true,
+                avoid_call_mode,
+                source,
+                controls,
+                render_reference,
+                events,
+            )
+            .map_err(|_| error)
         }
         Err(error) => Err(error),
     }
@@ -1023,6 +1117,7 @@ fn open_microphone_stream(
 fn open_input_device(
     device: &cpal::Device,
     fallback: bool,
+    avoiding_call_mode: bool,
     source: &AudioSourceState,
     controls: &Arc<LiveControls>,
     render_reference: &Arc<RenderReference>,
@@ -1077,6 +1172,7 @@ fn open_input_device(
         state,
         device_name,
         fallback,
+        avoiding_call_mode,
         watch,
     })
 }
@@ -1256,6 +1352,14 @@ fn handle_input_block(
             processing.suppression_report = None;
         }
     }
+    // Logged by the event pump, never here on the device thread.
+    if let Some(notice) = processing.suppression_notice.take() {
+        if let Err(TrySendError::Full(CaptureEvent::Notice(notice))) =
+            sender.try_send(CaptureEvent::Notice(notice))
+        {
+            processing.suppression_notice = Some(notice);
+        }
+    }
     if last_meter.elapsed() >= METER_INTERVAL {
         analysis.voice_probability = processing
             .voice
@@ -1326,6 +1430,8 @@ struct SourceProcessingConfig {
     studio_too_slow: bool,
     /// A change in what runs, until the capture event for it is sent.
     suppression_report: Option<NoiseSuppressionRuntime>,
+    /// Why the suppressor last changed on its own, until the event pump has it to log.
+    suppression_notice: Option<CaptureNotice>,
     safety: ChannelSafetyRuntime,
     /// The chain's and the safety limiter's delay. The suppressor's is added when reported.
     latency_samples: u32,
@@ -1418,6 +1524,7 @@ impl SourceProcessingConfig {
             suppression_fallback,
             studio_too_slow: false,
             suppression_report: None,
+            suppression_notice: None,
             safety,
             latency_samples: 0,
             processor_cpu_estimate: None,
@@ -1605,11 +1712,10 @@ impl SourceProcessingConfig {
             return;
         };
         if let Some((mean, worst)) = stage.hop_cost() {
-            eprintln!(
-                "[audio-engine] Studio is too slow here ({:.1} ms per 10 ms on average, {:.1} ms at worst); Strong takes over",
-                mean.as_secs_f32() * 1000.0,
-                worst.as_secs_f32() * 1000.0
-            );
+            self.suppression_notice = Some(CaptureNotice::StudioTooSlow {
+                mean_ms: mean.as_secs_f32() * 1000.0,
+                worst_ms: worst.as_secs_f32() * 1000.0,
+            });
         }
         stage.fall_back_to_standby(depth);
         self.running_suppression = NoiseSuppressionMode::Strong;
@@ -1621,8 +1727,8 @@ impl SourceProcessingConfig {
 
     /// A suppressor that errors is dropped for the rest of this capture so the microphone
     /// keeps working: Strong stands in for Studio, and sonora's own suppressor for Strong.
-    fn fall_back_after_error(&mut self, error: &SuppressorError) {
-        eprintln!("[audio-engine] noise suppression stopped: {error}");
+    fn fall_back_after_error(&mut self, error: SuppressorError) {
+        self.suppression_notice = Some(CaptureNotice::SuppressorStopped(error.0));
         let depth = self.settings.noise_suppression_depth;
         let Some(stage) = self.suppressor.as_mut() else {
             return;
@@ -1982,7 +2088,7 @@ fn process_source_samples(
     }
     if let Some(stage) = processing.suppressor.as_mut() {
         match stage.process(samples) {
-            Err(error) => processing.fall_back_after_error(&error),
+            Err(error) => processing.fall_back_after_error(error),
             Ok(())
                 if stage.overran()
                     && processing.running_suppression == NoiseSuppressionMode::Studio =>
@@ -2076,6 +2182,13 @@ fn spawn_capture_event_pump(
 ) {
     thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
+            let event = match event {
+                CaptureEvent::Notice(notice) => {
+                    notice.log();
+                    continue;
+                }
+                event => event,
+            };
             let emission = {
                 let Ok(mut engine) = shared_state.write() else {
                     break;
@@ -2126,6 +2239,7 @@ fn spawn_capture_event_pump(
                         source.runtime.noise_suppression = Some(runtime);
                         CaptureEmission::State(engine.snapshot())
                     }
+                    CaptureEvent::Notice(_) => continue,
                 }
             };
             match emission {
@@ -2154,6 +2268,27 @@ enum CaptureEvent {
     Runtime(AudioSourceRuntimeState),
     /// The microphone switched noise suppression mode, or its suppressor stopped.
     Suppression(NoiseSuppressionRuntime),
+    /// Something worth a line in the log, raised on the device thread, which never logs.
+    Notice(CaptureNotice),
+}
+
+#[derive(Debug)]
+enum CaptureNotice {
+    StudioTooSlow { mean_ms: f32, worst_ms: f32 },
+    SuppressorStopped(String),
+}
+
+impl CaptureNotice {
+    fn log(&self) {
+        match self {
+            Self::StudioTooSlow { mean_ms, worst_ms } => eprintln!(
+                "[audio-engine] Studio is too slow here ({mean_ms:.1} ms per 10 ms on average, {worst_ms:.1} ms at worst); Strong takes over"
+            ),
+            Self::SuppressorStopped(error) => {
+                eprintln!("[audio-engine] noise suppression stopped: {error}")
+            }
+        }
+    }
 }
 
 fn should_capture_source(source: &AudioSourceState, demand: CaptureDemand) -> bool {
@@ -3606,9 +3741,35 @@ pub mod platform {
         }
 
         fn command_available(command: &str) -> bool {
-            std::env::var_os("PATH")
-                .map(|paths| std::env::split_paths(&paths).any(|path| path.join(command).is_file()))
-                .unwrap_or(false)
+            system_tool(command).is_absolute()
+        }
+
+        /// Directories searched for the PipeWire and GStreamer tools before `PATH`, so a
+        /// writable directory early in `PATH` cannot stand in for them.
+        const SYSTEM_TOOL_DIRS: [&str; 4] = [
+            "/usr/bin",
+            "/bin",
+            "/usr/local/bin",
+            "/run/current-system/sw/bin",
+        ];
+
+        /// The absolute path of a system tool: from the system directories first, then
+        /// from an absolute entry in `PATH`. A tool found nowhere comes back as its bare
+        /// name, which fails to launch with the usual "not found".
+        pub(crate) fn system_tool(name: &str) -> std::path::PathBuf {
+            let system = SYSTEM_TOOL_DIRS
+                .iter()
+                .map(|dir| std::path::Path::new(dir).join(name));
+            let from_path = std::env::var_os("PATH")
+                .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(name));
+            system
+                .chain(from_path)
+                .find(|candidate| candidate.is_file())
+                .unwrap_or_else(|| std::path::PathBuf::from(name))
         }
 
         #[derive(Debug)]
@@ -3713,7 +3874,7 @@ pub mod platform {
         }
 
         fn spawn_pw_record(target: Option<&str>) -> Result<(Child, ChildStdout), CaptureError> {
-            let mut command = Command::new("pw-record");
+            let mut command = Command::new(system_tool("pw-record"));
             command
                 .arg("--record")
                 .arg("--raw")
@@ -3802,7 +3963,7 @@ pub mod platform {
         }
 
         pub fn list_output_devices() -> Option<Vec<AudioOutputDevice>> {
-            let output = Command::new("pw-dump").output().ok()?;
+            let output = Command::new(system_tool("pw-dump")).output().ok()?;
             if !output.status.success() {
                 return None;
             }
@@ -3889,7 +4050,7 @@ pub mod platform {
         }
 
         fn default_sink_name() -> Option<String> {
-            let output = Command::new("pactl")
+            let output = Command::new(system_tool("pactl"))
                 .args(["get-default-sink"])
                 .output()
                 .ok()?;

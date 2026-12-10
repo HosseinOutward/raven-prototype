@@ -32,6 +32,7 @@ var (
 	errWorkshopShareCap   = fiber.NewError(fiber.StatusForbidden, "Your account can’t share ports.")
 	errWorkshopUseCap     = fiber.NewError(fiber.StatusForbidden, "Your account can’t connect to shared ports.")
 	errWorkshopNotInCall  = fiber.NewError(fiber.StatusForbidden, "Join the call to share or use a port in it.")
+	errWorkshopLimited    = fiber.NewError(fiber.StatusForbidden, "You can’t share ports in this room.")
 	errWorkshopPlace      = fiber.NewError(fiber.StatusNotFound, "That place isn’t available.")
 	errWorkshopDailyLimit = fiber.NewError(fiber.StatusTooManyRequests, "You have used the day’s port sharing traffic this server allows. It resets at midnight UTC.")
 )
@@ -99,13 +100,16 @@ func (s *Server) workshopConfig(c *fiber.Ctx) error {
 type workshopPlace struct {
 	kind string
 	id   string
-	// members is everyone who belongs to the place, in or out of the call.
+	// members is everyone who may see the place, in or out of the call.
 	members []string
+	// limited is whether the owner's rules let this person only listen or read there. They
+	// may use what others share and share nothing themselves.
+	limited bool
 }
 
 // workshopAccess decides whether a person may use a place for port sharing: in a voice
-// nest they must be in the call, in a text room they must be a member. It returns the
-// place's members. It is called when a share is made, when a connection opens and again
+// nest they must be in the call, in a text room they must be a member, and it must not be
+// hidden from them. It returns the place's members. It is called when a share is made, when a connection opens and again
 // whenever someone leaves, so being let in once is never enough.
 func (s *Server) workshopAccess(user User, kind, placeID string) (workshopPlace, error) {
 	place := workshopPlace{kind: kind, id: placeID}
@@ -128,7 +132,12 @@ func (s *Server) workshopAccess(user User, kind, placeID string) (workshopPlace,
 		if !inCall {
 			return place, errWorkshopNotInCall
 		}
-		_, place.members, err = s.nestAudience(nest.ID)
+		var treeID string
+		if treeID, place.members, err = s.nestAudience(nest.ID); err != nil || treeID == "" {
+			return place, err
+		}
+		level, err := s.roomLevelOf(s.db, treeID, nestRoom(nest), user.ID)
+		place.limited = level < roomLevelFull
 		return place, err
 	case workshopPlaceRoom:
 		access, err := s.chatAccessFor(s.db, placeID, user.ID)
@@ -138,7 +147,8 @@ func (s *Server) workshopAccess(user User, kind, placeID string) (workshopPlace,
 		if access.Kind != chatKindNest {
 			return place, errWorkshopPlace
 		}
-		place.members, err = s.treeMemberIDs(access.TreeID)
+		place.limited = access.ViewOnly
+		place.members, err = treeRoomMemberIDs(s.db, access.TreeID, roomKey{layoutKindText, placeID})
 		return place, err
 	}
 	return place, errWorkshopPlace
@@ -251,6 +261,9 @@ func (s *Server) createWorkshopShare(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	if place.limited {
+		return errWorkshopLimited
+	}
 	spec := relay.Spec{
 		PublisherID: user.ID,
 		PlaceKind:   body.PlaceKind,
@@ -348,16 +361,25 @@ func (s *Server) listWorkshopShares(c *fiber.Ctx) error {
 // workshopAuthenticate is the relay's Hello check. It accepts what requireAuth accepts:
 // a live, unexpired session of an active account that is not stuck on a temporary password.
 func (s *Server) workshopAuthenticate(token string) (User, error) {
-	var userID, expiresAt string
-	err := s.db.QueryRow(
-		`SELECT user_id, expires_at FROM auth_sessions WHERE id = ? AND revoked_at IS NULL`, token,
-	).Scan(&userID, &expiresAt)
+	user, _, err := s.workshopAuthenticateSession(token)
+	return user, err
+}
+
+// workshopAuthenticateSession is workshopAuthenticate that also names the sign-in, by its
+// public id, so its relay connections can be cut when it ends.
+func (s *Server) workshopAuthenticateSession(token string) (User, string, error) {
+	sessionID, userID, expiresAt, err := s.sessionForToken(token)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && sessionExpired(expiresAt)) {
-		return User{}, fiber.NewError(fiber.StatusUnauthorized, "Sign in again to use port sharing.")
+		return User{}, "", fiber.NewError(fiber.StatusUnauthorized, "Sign in again to use port sharing.")
 	}
 	if err != nil {
-		return User{}, err
+		return User{}, "", err
 	}
+	user, err := s.workshopUser(userID)
+	return user, sessionID, err
+}
+
+func (s *Server) workshopUser(userID string) (User, error) {
 	user, err := s.findUserByID(userID)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (user.Status != userStatusActive || user.MustChangePassword)) {
 		return User{}, fiber.NewError(fiber.StatusUnauthorized, "Sign in again to use port sharing.")
@@ -408,7 +430,10 @@ func (s *Server) workshopMay(userID, kind, placeID string, publishing bool) erro
 	if s.workshop.Usage.Exhausted(userID) {
 		return errWorkshopDailyLimit
 	}
-	_, err = s.workshopAccess(user, kind, placeID)
+	place, err := s.workshopAccess(user, kind, placeID)
+	if err == nil && publishing && place.limited {
+		err = errWorkshopLimited
+	}
 	return err
 }
 
@@ -467,11 +492,11 @@ func (s *Server) sweepWorkshopSessions() {
 	if s.relayServer == nil {
 		return
 	}
-	for _, token := range s.relayServer.Sessions() {
+	for _, sessionID := range s.relayServer.Sessions() {
 		var expiresAt string
-		err := s.db.QueryRow(`SELECT expires_at FROM auth_sessions WHERE id = ? AND revoked_at IS NULL`, token).Scan(&expiresAt)
+		err := s.db.QueryRow(`SELECT expires_at FROM auth_sessions WHERE id = ? AND revoked_at IS NULL`, sessionID).Scan(&expiresAt)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && sessionExpired(expiresAt)) {
-			s.relayServer.EndSession(token)
+			s.relayServer.EndSession(sessionID)
 		} else if err != nil {
 			log.Printf("workshop: check session: %v", err)
 		}
@@ -479,17 +504,21 @@ func (s *Server) sweepWorkshopSessions() {
 }
 
 // publishWorkshopEvent tells the people who may see a share about a change to it: the
-// publisher and the members of its place who are in its audience.
+// publisher and the members of its place who are in its audience. The end of a share whose
+// place is gone goes to the publisher alone: the rules about who could see that place went
+// with it, and the place's end already reached everyone who could.
 func (s *Server) publishWorkshopEvent(kind string, info relay.ShareInfo, reason relay.EndReason) {
 	recipients := []string{info.PublisherID}
 	var members []string
 	switch info.PlaceKind {
 	case workshopPlaceNest:
-		_, members, _ = s.nestAudience(info.PlaceID)
+		if nest, err := s.findNest(info.PlaceID); err == nil && nest.Status == "active" {
+			_, members, _ = s.nestAudience(info.PlaceID)
+		}
 	case workshopPlaceRoom:
 		var treeID sql.NullString
-		if err := s.db.QueryRow(`SELECT tree_id FROM chat_conversations WHERE id = ?`, info.PlaceID).Scan(&treeID); err == nil && treeID.Valid {
-			members, _ = s.treeMemberIDs(treeID.String)
+		if err := s.db.QueryRow(`SELECT tree_id FROM chat_conversations WHERE id = ? AND status = 'active'`, info.PlaceID).Scan(&treeID); err == nil && treeID.Valid {
+			members, _ = treeRoomMemberIDs(s.db, treeID.String, roomKey{layoutKindText, info.PlaceID})
 		}
 	}
 	allowed := map[string]bool{}
@@ -529,12 +558,12 @@ func relayError(err error) error {
 	return errors.New("Port sharing isn’t available right now.")
 }
 
-func (p relayPolicy) Authenticate(token string) (string, error) {
-	user, err := p.s.workshopAuthenticate(token)
+func (p relayPolicy) Authenticate(token string) (string, string, error) {
+	user, sessionID, err := p.s.workshopAuthenticateSession(token)
 	if err != nil {
-		return "", relayError(err)
+		return "", "", relayError(err)
 	}
-	return user.ID, nil
+	return user.ID, sessionID, nil
 }
 
 func (p relayPolicy) MayPublish(userID string, share relay.ShareInfo) error {
@@ -555,7 +584,11 @@ func (s *Server) StartRelay(addr, certFile, keyFile string) error {
 // networks that block UDP. It is off while the server's port sharing switch is.
 func (s *Server) relayWebSocket() fiber.Handler {
 	upgrade := websocket.New(func(c *websocket.Conn) {
-		s.relayServer.ServeWebSocket(c)
+		release, _ := c.Locals("relayRelease").(func())
+		if release == nil {
+			release = func() {}
+		}
+		s.relayServer.ServeWebSocketAdmitted(c, release)
 	}, websocket.Config{ReadBufferSize: 32 * 1024, WriteBufferSize: 32 * 1024})
 	return func(c *fiber.Ctx) error {
 		if !s.workshop.Limits().Enabled {
@@ -564,7 +597,18 @@ func (s *Server) relayWebSocket() fiber.Handler {
 		if !websocket.IsWebSocketUpgrade(c) {
 			return fiber.ErrUpgradeRequired
 		}
-		return upgrade(c)
+		// Nobody has signed in yet at this point, so the caps on strangers apply.
+		release, ok := s.relayServer.AdmitPending(clientIP(c))
+		if !ok {
+			c.Set(fiber.HeaderRetryAfter, "10")
+			return fiber.NewError(fiber.StatusServiceUnavailable, "Port sharing is busy. Try again in a moment.")
+		}
+		c.Locals("relayRelease", release)
+		if err := upgrade(c); err != nil {
+			release()
+			return err
+		}
+		return nil
 	}
 }
 
