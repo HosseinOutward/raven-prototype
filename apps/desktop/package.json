@@ -15,9 +15,15 @@
     "mobile-native:dev": "bun run tauri android dev",
     "mobile-native:build": "bun run tauri android build",
     "mobile-native:check": "bun test && bun run mobile-native:build --debug --apk",
-    "mobile-native:phone": "bun run tauri android phone"
+    "mobile-native:phone": "bun run tauri android phone",
+    "web:dev": "vite --config web/vite.config.ts",
+    "web:build": "tsc -p web && vite build --config web/vite.config.ts",
+    "web:android": "bun run web:build && tar -xzf node_modules/@capacitor/cli/assets/android-template.tar.gz -C web/android gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties settings.gradle gradle.properties && cap sync android && cd web/android && ./gradlew assemble"
   },
   "dependencies": {
+    "@capacitor/android": "^8.6.0",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.6.0",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
@@ -32,6 +38,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "emojibase-data": "18.0.0",
+    "livekit-client": "^2.23.0",
     "lottie-web": "5.13.0",
     "lowlight": "3.3.0",
     "lucide-react": "^1.72.0",
@@ -42,6 +49,7 @@
     "thumbhash": "^0.1.1"
   },
   "devDependencies": {
+    "@capacitor/cli": "^8.6.0",
     "@resvg/resvg-js": "^2.6.2",
     "@tauri-apps/cli": "^2.12.4",
     "@types/react": "^19.3.0",
