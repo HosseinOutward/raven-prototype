@@ -71,11 +71,11 @@ A fresh install signs in to `https://mimir.rvn.bluehour.cloud` by default; `-Api
 
 The app also runs in a browser, for iPhones: `https://updates.rvn.bluehour.cloud/app/`.
 In Safari, Share → Add to Home Screen gives it an icon and a full screen. Calls end when
-the phone locks or the app is in the background; chat is not affected. It is uploaded by
-hand, not by `release.ps1`:
+the phone locks or the app is in the background; chat is not affected. The `Web app`
+workflow publishes `Raven_X.Y.Z_web.zip` on the GitHub release; unzip it to `web\dist` and
+upload it by hand (or build it with `cd apps\desktop; bun run web:build`):
 
 ```powershell
-cd apps\desktop; bun run web:build
 ssh raven "rm -rf /srv/raven/releases/app.new"
 scp -r web\dist raven:/srv/raven/releases/app.new
 ssh raven "cd /srv/raven/releases && rm -rf app.old && { [ ! -d app ] || mv app app.old; } && mv app.new app"
