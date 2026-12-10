@@ -78,8 +78,11 @@ upload it by hand (or build it with `cd apps\desktop; bun run web:build`):
 ```powershell
 ssh raven "rm -rf /srv/raven/releases/app.new"
 scp -r web\dist raven:/srv/raven/releases/app.new
-ssh raven "cd /srv/raven/releases && rm -rf app.old && { [ ! -d app ] || mv app app.old; } && mv app.new app"
+ssh raven "cd /srv/raven/releases && chmod -R a+rX app.new && rm -rf app.old && { [ ! -d app ] || mv app app.old; } && mv app.new app"
 ```
+
+scp from Windows can create the folders as owner-only (`700`); nginx then answers 404, so the
+swap makes them readable first.
 
 The releases container never caches `/app/` itself (`infra/raven/releases-nginx.conf`), and
 the API allows the page's origin (`RAVEN_CORS_ALLOWED_ORIGINS` in `infra/raven/compose.yaml`).
